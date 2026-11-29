@@ -63,6 +63,16 @@ def send_keys(monitor, keys):
         time.sleep(0.05)
 
 
+def spawn_expect(monitor, process, log, command, marker, status, timeout=30):
+    send_line(monitor, command)
+    text = wait_for_log(process, log, marker, timeout=timeout)
+    start = text.index(marker) + len(marker)
+    expected = f"exit status={status}"
+    text = wait_for_log(process, log, expected, timeout=timeout, start=start)
+    start = text.index(expected, start) + len(expected)
+    wait_for_log(process, log, "condr:/# ", timeout=timeout, start=start)
+
+
 def start_qemu(iso, disk, serial_path, monitor_path):
     command = [
         QEMU, "-M", "q35", "-m", "512M", "-smp", "1",
@@ -164,6 +174,24 @@ def main():
             marker_end = mem_log.index(mem_marker) + len(mem_marker)
             mem_log = wait_for_log(process, log, "exit status=0",
                                    timeout=30, start=marker_end)
+            mem_status_end = mem_log.index("exit status=0", marker_end) + len("exit status=0")
+            wait_for_log(process, log, "condr:/# ", timeout=30, start=mem_status_end)
+
+            # Real Ring 3 execution tests: PROT_EXEC runs, while instruction
+            # fetch from PROT_READ/PROT_NONE and writes/reads to forbidden
+            # mappings must fault with status 128 + 14 without killing QEMU.
+            spawn_expect(monitor, process, log, "spawn exec",
+                         "C.O.N.D.R user exec: PROT_EXEC ok", 0)
+            spawn_expect(monitor, process, log, "spawn exec read",
+                         "C.O.N.D.R user exec: trying PROT_READ", 142)
+            spawn_expect(monitor, process, log, "spawn exec none",
+                         "C.O.N.D.R user exec: trying PROT_NONE", 142)
+            spawn_expect(monitor, process, log, "spawn exec write",
+                         "C.O.N.D.R user exec: trying write to PROT_READ", 142)
+            spawn_expect(monitor, process, log, "spawn exec prnone",
+                         "C.O.N.D.R user exec: trying read from PROT_NONE", 142)
+            if process.poll() is not None:
+                raise RuntimeError("QEMU exited after a user protection fault")
 
             # Syscall 8 coverage: launch the keyboard demo on demand. It takes
             # focus, reads five characters one at a time and echoes them back.

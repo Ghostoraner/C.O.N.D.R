@@ -67,6 +67,8 @@ extern "C" const u8 _binary_build_user_args_elf_start[];
 extern "C" const u8 _binary_build_user_args_elf_end[];
 extern "C" const u8 _binary_build_user_mem_elf_start[];
 extern "C" const u8 _binary_build_user_mem_elf_end[];
+extern "C" const u8 _binary_build_user_exec_elf_start[];
+extern "C" const u8 _binary_build_user_exec_elf_end[];
 
 static bool fits(u64 offset, u64 length, u64 total) {
     return offset <= total && length <= total - offset;
@@ -254,6 +256,12 @@ const u8* mem_image(usize& size) {
     size = static_cast<usize>(_binary_build_user_mem_elf_end
         - _binary_build_user_mem_elf_start);
     return _binary_build_user_mem_elf_start;
+}
+
+const u8* exec_image(usize& size) {
+    size = static_cast<usize>(_binary_build_user_exec_elf_end
+        - _binary_build_user_exec_elf_start);
+    return _binary_build_user_exec_elf_start;
 }
 
 } // namespace nord::mm::elf_loader

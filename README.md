@@ -186,12 +186,17 @@ exact requested byte address and only page-aligns physical allocation and
 release; shrinking frees only pages fully above the new break. `mmap` honors
 `PROT_READ`, `PROT_WRITE`, `PROT_EXEC` and `PROT_NONE`, enforces read-only and
 inaccessible mappings, and rejects unsupported `PROT_*`/flag bits. The first
-access to a page raises a page fault; the kernel allocates a zero-filled page,
-applies the mapping permissions and retries the instruction. `copy_from_user`
-and `copy_to_user` walk the current address space, resolve demand-zero pages and
-enforce access rights, so an invalid pointer returns an error instead of
-faulting the kernel. The built-in `mem` program exercises this path, including
-negative cases; run it with `spawn mem`.
+access to a page raises a page fault; the kernel decodes read/write/instruction-
+fetch from the error code, allocates a zero-filled page, applies the mapping
+permissions and retries only legitimate demand faults. Present protection or
+NX violations are never retried; they terminate the task with status
+`128 + 14`. Instruction fetch requires `PROT_EXEC`, and on CPUs with NX the
+kernel marks non-executable mappings NX. `copy_from_user` and `copy_to_user`
+walk the current address space, resolve demand-zero pages and enforce access
+rights, so an invalid pointer returns an error instead of faulting the kernel.
+The built-in `mem` and `exec` programs exercise this path, including real Ring 3
+reads, writes and instruction fetches; run them with `spawn mem` and
+`spawn exec` (plus `spawn exec read|none|write|prnone` for the negative cases).
 
 The `kbd-demo` program (`user/kbd_demo.asm`) shows the flow: it takes focus,
 reads five characters, echoes them, and returns focus to the console. It is not
@@ -382,12 +387,18 @@ User-программы входят в ядро через `int 0x80`. Номе
 страницы, целиком лежащие выше новой границы. `mmap` поддерживает
 `PROT_READ`, `PROT_WRITE`, `PROT_EXEC` и `PROT_NONE`, запрещает запись в
 read-only отображения и отклоняет неподдерживаемые биты `PROT_*`/flags.
-Первое обращение к странице вызывает page fault; ядро выделяет заполненную
-нулями страницу, применяет права отображения и повторяет инструкцию.
+Первое обращение к странице вызывает page fault; ядро определяет из кода
+ошибки чтение, запись или выборку инструкции, выделяет заполненную нулями
+страницу, применяет права отображения и повторяет только корректный demand
+fault. Нарушения прав на присутствующей странице и NX никогда не повторяются:
+задача завершается со статусом `128 + 14`. Выборка инструкции требует
+`PROT_EXEC`, а при поддержке NX неисполняемые отображения помечаются NX.
 `copy_from_user` и `copy_to_user` обходят адресное пространство, материализуют
 страницы `brk`/`mmap` и проверяют права доступа, поэтому неверный указатель
-возвращает ошибку, а не роняет ядро. Встроенная программа `mem` проверяет этот
-путь, включая негативные случаи; запусти её командой `spawn mem`.
+возвращает ошибку, а не роняет ядро. Встроенные программы `mem` и `exec`
+проверяют этот путь, включая реальные чтение, запись и выборку инструкций в
+Ring 3; запускай их командами `spawn mem` и `spawn exec` (негативные режимы:
+`spawn exec read|none|write|prnone`).
 
 Программа `kbd-demo` (`user/kbd_demo.asm`) показывает весь сценарий: берёт
 фокус, читает пять символов, повторяет их и возвращает фокус консоли. Она не

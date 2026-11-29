@@ -1,6 +1,7 @@
 #include <test/test.hpp>
 #include <arch/x86_64/dev/keyboard.hpp>
 #include <arch/x86_64/dev/timer.hpp>
+#include <arch/x86_64/cpu/nx.hpp>
 #include <arch/x86_64/cpu/scheduler.hpp>
 #include <fs/nvmfs.hpp>
 #include <ipc/ipc.hpp>
@@ -362,6 +363,37 @@ static bool process_spawn_mem(usize) {
         if (!wait(static_cast<i32>(pid), status, child) || child != pid || status != 0)
             return false;
     }
+    return mm::pmm::used_bytes() == baseline;
+}
+
+// Real Ring 3 execution attempts: PROT_EXEC must run, while instruction fetch
+// from PROT_READ/PROT_NONE and a write to PROT_READ must fault. A faulting
+// child exits with 128 + 14 and must not leak pages or take down the kernel.
+static bool process_spawn_exec(usize) {
+    using nord::arch::scheduler::current_id;
+    using nord::arch::scheduler::wait;
+
+    if (current_id() == 0) return true;
+    process::install_builtins();
+
+    const char* envp[] = {nullptr};
+    auto run = [&](const char* mode, i32 expected) -> bool {
+        const char* argv[] = {"exec", mode, nullptr};
+        u32 pid = 0;
+        i32 status = -1;
+        u32 child = 0;
+        if (!process::spawn("exec", argv, envp, pid) || !pid) return false;
+        if (!wait(static_cast<i32>(pid), status, child) || child != pid) return false;
+        return status == expected;
+    };
+
+    if (!run("exec", 0)) return false;
+    const u64 baseline = mm::pmm::used_bytes();
+    if (!run("read", 128 + 14)) return false;
+    if (!run("none", 128 + 14)) return false;
+    if (!run("write", 128 + 14)) return false;
+    if (!run("prnone", 128 + 14)) return false;
+    if (!run("exec", 0)) return false;
     return mm::pmm::used_bytes() == baseline;
 }
 
@@ -936,13 +968,13 @@ static bool address_space_user_memory(usize) {
     if (!mmap(space, 0, 2 * PAGE_SIZE, 3, 0x22, faulted)) {
         ok = false;
     } else {
-        if (!handle_fault(space, faulted + PAGE_SIZE, true)) ok = false;
+        if (!handle_fault(space, faulted + PAGE_SIZE, FaultAccess::write)) ok = false;
         u64 value = ~static_cast<u64>(0);
         if (!copy_from_user(space, &value, faulted + PAGE_SIZE, sizeof(value))
             || value != 0)
             ok = false;
     }
-    if (handle_fault(space, space.user_base + 0x2000, true)) ok = false;
+    if (handle_fault(space, space.user_base + 0x2000, FaultAccess::write)) ok = false;
 
     destroy(space);
     return ok;
@@ -1016,9 +1048,17 @@ static bool address_space_mmap_protections(usize) {
         return false;
     };
 
+    // An instruction fetch into a not-present PROT_READ page must be rejected
+    // without materializing it, independent of NX support.
+    vaddr_t read_exec_denied = 0;
+    const u64 before_exec_denied = mm::pmm::used_bytes();
+    u64 value = 0;
+    if (!mmap(space, 0, PAGE_SIZE, 1, 0x22, read_exec_denied)) return fail();
+    if (handle_fault(space, read_exec_denied, FaultAccess::execute)) return fail();
+    if (mm::pmm::used_bytes() != before_exec_denied) return fail();
+
     vaddr_t read_only = 0;
     const u64 before_map = mm::pmm::used_bytes();
-    u64 value = 0;
     if (!mmap(space, 0, PAGE_SIZE, 1, 0x22, read_only)) return fail();
     // Creating the mapping must not allocate a physical page yet.
     if (mm::pmm::used_bytes() != before_map) return fail();
@@ -1032,24 +1072,34 @@ static bool address_space_mmap_protections(usize) {
         return fail();
     if (mm::pmm::used_bytes() <= before_map) return fail();
     if (copy_to_user(space, read_only, &value, sizeof(value))) return fail();
-    if (handle_fault(space, read_only, true)) return fail();
+    if (handle_fault(space, read_only, FaultAccess::write)) return fail();
     value = ~static_cast<u64>(0);
     if (!copy_from_user(space, &value, read_only, sizeof(value)) || value != 0)
         return fail();
+    // With NX a present read-only page must reject instruction fetch; without
+    // NX the hardware cannot enforce data/code separation.
+    if (arch::nx_enabled()) {
+        if (handle_fault(space, read_only, FaultAccess::execute)) return fail();
+    } else if (!handle_fault(space, read_only, FaultAccess::execute)) {
+        return fail();
+    }
 
     vaddr_t none = 0;
     if (!mmap(space, 0, PAGE_SIZE, 0, 0x22, none)) return fail();
     const u64 before_none = mm::pmm::used_bytes();
     value = 0;
-    if (handle_fault(space, none, false)) return fail();
-    if (handle_fault(space, none, true)) return fail();
+    if (handle_fault(space, none, FaultAccess::read)) return fail();
+    if (handle_fault(space, none, FaultAccess::write)) return fail();
     if (copy_from_user(space, &value, none, sizeof(value))) return fail();
     if (copy_to_user(space, none, &value, sizeof(value))) return fail();
     if (mm::pmm::used_bytes() != before_none) return fail();
 
     vaddr_t executable = 0;
     if (!mmap(space, 0, PAGE_SIZE, 4, 0x22, executable)) return fail();
-    if (!handle_fault(space, executable, false)) return fail();
+    if (!handle_fault(space, executable, FaultAccess::execute)) return fail();
+    // The materialized PROT_EXEC page is executable but not writable.
+    if (!handle_fault(space, executable, FaultAccess::execute)) return fail();
+    if (handle_fault(space, executable, FaultAccess::write)) return fail();
 
     vaddr_t bad = 0;
     if (mmap(space, 0, PAGE_SIZE, 8, 0x22, bad)) return fail();
@@ -1063,8 +1113,8 @@ static bool address_space_mmap_protections(usize) {
     if (copy_from_user(space, &probe, space.user_base - 1, 1)) return fail();
     if (copy_to_user(space, space.user_limit, &probe, 1)) return fail();
     if (copy_from_user(space, &probe, space.user_base, 1)) return fail();
-    if (handle_fault(space, space.user_base, false)) return fail();
-    if (handle_fault(space, space.user_limit, true)) return fail();
+    if (handle_fault(space, space.user_base, FaultAccess::read)) return fail();
+    if (handle_fault(space, space.user_limit, FaultAccess::write)) return fail();
 
     destroy(space);
     return true;
@@ -1149,6 +1199,7 @@ static bool register_once = []() -> bool {
     TestSuite::register_test("process_lifecycle", 2, &process_lifecycle);
     TestSuite::register_test("process_spawn_argv", 1, &process_spawn_argv);
     TestSuite::register_test("process_spawn_mem", 1, &process_spawn_mem);
+    TestSuite::register_test("process_spawn_exec", 1, &process_spawn_exec);
     TestSuite::register_test("scheduler_sleep_wake", 2, &scheduler_sleep_wake);
     TestSuite::register_test("ipc_blocking_receive", 1, &ipc_blocking_receive);
     TestSuite::register_test("nvmfs_node_capacity", 1, &nvmfs_node_capacity);

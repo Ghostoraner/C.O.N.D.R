@@ -39,14 +39,21 @@ extern "C" Registers* isr_dispatch(Registers* r) {
         if (r->vector == 3 && idt::handler_for(3)) return r;
         // Demand paging: a not-present fault inside a brk/mmap region is
         // resolved by materializing a zero-filled page and retrying the
-        // instruction. Protection faults and addresses outside the recorded
-        // anonymous regions still terminate the task (or panic in kernel).
+        // instruction. The error code distinguishes read, write and
+        // instruction-fetch (bit 4); an execute fault is only materialized for
+        // PROT_EXEC mappings. Present-page protection faults, including NX
+        // violations, are never retried and terminate the task (or panic in
+        // kernel mode).
         if (r->vector == 14) {
             auto* space = scheduler::current_address_space();
             const u64 address = read_cr2();
             const u64 error = r->error_code;
-            if (space && !(error & 1)
-                && mm::address_space::handle_fault(*space, address, (error & 2) != 0))
+            const bool present = (error & 1) != 0;
+            auto access = mm::address_space::FaultAccess::read;
+            if (error & 0x10) access = mm::address_space::FaultAccess::execute;
+            else if (error & 2) access = mm::address_space::FaultAccess::write;
+            if (space && !present
+                && mm::address_space::handle_fault(*space, address, access))
                 return r;
         }
         if ((r->cs & 3) == 3) {

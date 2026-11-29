@@ -69,7 +69,10 @@ Each address space owns a private PML4 slot. The ELF image and the initial
 stack occupy the bottom of the slot; above them the kernel reserves a `brk`
 heap followed by an anonymous `mmap` region. Both regions are demand-paged:
 the kernel records the range and permissions, and the first access to a page
-raises `#PF`, which allocates a zero-filled page and retries the instruction.
+raises `#PF`. The handler decodes the access type (read, write or instruction fetch)
+from the error code; it allocates a zero-filled page and retries only a valid
+demand fault. A protection fault on a present page, or an NX violation, is
+never retried and terminates the task with status `128 + 14`.
 
 `brk` moves the program break within `[brk_start, brk_limit]` and remembers the
 exact byte requested; `brk(0)` returns that exact break. Growing the break only
@@ -78,8 +81,12 @@ unmaps and frees pages that lie entirely above the new break, while the page
 containing a partially shrunk break stays mapped. `mmap` allocates anonymous
 pages only: `PROT_READ` (`1`), `PROT_WRITE` (`2`) and `PROT_EXEC` (`4`) are
 honored, and `PROT_NONE` (`0`) creates an inaccessible mapping that never
-materializes a page. A read-only mapping rejects writes, and unsupported
-`PROT_*` or flag bits are rejected with `-1` instead of being ignored. The
+materializes a page. Instruction fetch requires `PROT_EXEC`; when the CPU
+supports NX, non-executable mappings are marked NX, so code cannot run from
+read-only data or the stack. Without NX, present data pages remain executable
+because the hardware cannot enforce the distinction. A read-only mapping
+rejects writes, and unsupported `PROT_*` or flag bits are rejected with `-1`
+instead of being ignored. The
 `flags` argument must contain `MAP_ANONYMOUS` (`0x20`) and may contain
 `MAP_PRIVATE` (`0x02`); the address hint is accepted for ABI compatibility and
 `fd`/`offset` are not used. `mmap(length)` with the length in `RDI` and a zero

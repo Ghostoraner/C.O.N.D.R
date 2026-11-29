@@ -120,6 +120,22 @@ static bool resolve_page(AddressSpace& space, vaddr_t page, bool write) {
     return allocate_page(space, page, writable, executable);
 }
 
+static bool pte_allows(u64 entry, FaultAccess access) {
+    if (!(entry & PAGE_PRESENT)) return false;
+    switch (access) {
+        case FaultAccess::read:
+            return true;
+        case FaultAccess::write:
+            return (entry & PAGE_WRITABLE) != 0;
+        case FaultAccess::execute:
+            // Without NX the hardware cannot distinguish data from code, so
+            // every present page is executable. With NX, only pages that were
+            // materialized with PROT_EXEC have the NX bit clear.
+            return !arch::nx_enabled() || !(entry & PAGE_NX);
+    }
+    return false;
+}
+
 static paddr_t unmap_page(AddressSpace& space, vaddr_t address) {
     u64* pte = lookup_pte(space, address);
     if (!pte) return 0;
@@ -329,20 +345,24 @@ bool mmap(AddressSpace& space, vaddr_t hint, usize length, u32 prot, u32 flags,
     return true;
 }
 
-bool handle_fault(AddressSpace& space, vaddr_t address, bool write) {
+bool handle_fault(AddressSpace& space, vaddr_t address, FaultAccess access) {
     if (!space.root || address < space.user_base || address >= space.user_limit)
         return false;
     const vaddr_t page = align_down(address, PAGE_SIZE);
     const u64 entry = page_entry(space, page);
     if (entry & PAGE_PRESENT) {
-        if (write && !(entry & PAGE_WRITABLE)) return false;
-        return true;
+        // A present-page fault is a protection violation (write to a read-only
+        // page or instruction fetch of an NX page). Demand paging cannot fix
+        // it, so the caller must not retry the instruction.
+        return pte_allows(entry, access);
     }
     bool readable = false;
     bool writable = false;
     bool executable = false;
     if (!anonymous_page(space, page, readable, writable, executable)) return false;
-    if (write ? !writable : !readable) return false;
+    const bool allowed = access == FaultAccess::read ? readable
+        : access == FaultAccess::write ? writable : executable;
+    if (!allowed) return false;
     return allocate_page(space, page, writable, executable);
 }
 

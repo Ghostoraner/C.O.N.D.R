@@ -40,6 +40,15 @@ struct AddressSpace {
 
 static constexpr vaddr_t USER_SLOT_SIZE = 0x0000008000000000ULL;
 
+// The access that triggered a page fault. On x86-64 the error code carries the
+// instruction-fetch bit separately from read/write, so execution must be
+// checked against PROT_EXEC instead of being treated as a read.
+enum class FaultAccess {
+    read,
+    write,
+    execute,
+};
+
 bool create(AddressSpace& space);
 void destroy(AddressSpace& space);
 // Records the boot-time kernel PML4 so new address spaces always clone the
@@ -68,9 +77,12 @@ bool mmap(AddressSpace& space, vaddr_t hint, usize length, u32 prot, u32 flags,
 // Initializes the program break after the ELF image has been mapped. The
 // break starts above the image and the user stack.
 bool set_brk_start(AddressSpace& space, vaddr_t image_end);
-// Resolves a user page fault by materializing an anonymous page. Returns true
-// when the faulting instruction may be retried.
-bool handle_fault(AddressSpace& space, vaddr_t address, bool write);
+// Resolves a user page fault by materializing an anonymous page with the
+// permissions required by `access`. Returns true when the faulting instruction
+// may be retried. A present-page protection fault (including an NX violation)
+// is never resolved by demand paging and reports false when the PTE denies the
+// requested access.
+bool handle_fault(AddressSpace& space, vaddr_t address, FaultAccess access);
 bool copy_to_user(const AddressSpace& space, vaddr_t destination, const void* source, usize size);
 bool copy_from_user(const AddressSpace& space, void* destination, vaddr_t source, usize size);
 bool contains(const AddressSpace& space, vaddr_t address, usize size);
