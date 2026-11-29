@@ -22,8 +22,19 @@ static constexpr vaddr_t USER_STACK_TOP_OFFSET = 0x01000000ULL;
 static constexpr vaddr_t USER_MMAP_OFFSET = 0x10000000ULL;
 static constexpr vaddr_t USER_MMAP_LIMIT_OFFSET = 0x40000000ULL;
 
+static constexpr u32 PROT_READ = 1;
 static constexpr u32 PROT_WRITE = 2;
 static constexpr u32 PROT_EXEC = 4;
+static constexpr u32 PROT_ALLOWED = PROT_READ | PROT_WRITE | PROT_EXEC;
+static constexpr u32 MAP_PRIVATE = 0x02;
+static constexpr u32 MAP_ANONYMOUS = 0x20;
+static constexpr u32 MAP_ALLOWED = MAP_PRIVATE | MAP_ANONYMOUS;
+
+static bool align_up_page(vaddr_t value, vaddr_t& aligned) {
+    if (value > ~static_cast<vaddr_t>(0) - (PAGE_SIZE - 1)) return false;
+    aligned = align_up(value, PAGE_SIZE);
+    return true;
+}
 
 static paddr_t g_kernel_root;
 
@@ -72,10 +83,13 @@ static u64 page_entry(const AddressSpace& space, vaddr_t address) {
 }
 
 // Reports whether `page` belongs to a demand-zero region and, if so, what
-// permissions a newly materialized page should receive.
+// permissions a newly materialized page should receive. PROT_NONE mappings are
+// deliberately still reported as anonymous, but with readable == false, so the
+// fault and copy paths reject them instead of materializing a page.
 static bool anonymous_page(const AddressSpace& space, vaddr_t page,
-                           bool& writable, bool& executable) {
+                           bool& readable, bool& writable, bool& executable) {
     if (page >= space.brk_start && page < space.brk_current) {
+        readable = true;
         writable = true;
         executable = false;
         return true;
@@ -83,6 +97,7 @@ static bool anonymous_page(const AddressSpace& space, vaddr_t page,
     for (usize i = 0; i < space.mapping_count; ++i) {
         const UserMapping& mapping = space.mappings[i];
         if (page >= mapping.start && page < mapping.end) {
+            readable = mapping.readable;
             writable = mapping.writable;
             executable = mapping.executable;
             return true;
@@ -97,10 +112,11 @@ static bool resolve_page(AddressSpace& space, vaddr_t page, bool write) {
         if (write && !(entry & PAGE_WRITABLE)) return false;
         return true;
     }
+    bool readable = false;
     bool writable = false;
     bool executable = false;
-    if (!anonymous_page(space, page, writable, executable)) return false;
-    if (write && !writable) return false;
+    if (!anonymous_page(space, page, readable, writable, executable)) return false;
+    if (write ? !writable : !readable) return false;
     return allocate_page(space, page, writable, executable);
 }
 
@@ -252,36 +268,49 @@ bool brk(AddressSpace& space, vaddr_t requested, vaddr_t& result) {
         result = space.brk_current;
         return true;
     }
-    if (requested > ~static_cast<vaddr_t>(0) - (PAGE_SIZE - 1)) return false;
-    const vaddr_t target = align_up(requested, PAGE_SIZE);
-    if (target < space.brk_start || target > space.brk_limit) return false;
-    if (target < space.brk_current) {
-        for (vaddr_t page = target; page < space.brk_current; page += PAGE_SIZE) {
+    if (requested < space.brk_start || requested > space.brk_limit) return false;
+
+    // Keep the break at the exact requested byte. Pages are only unmapped when
+    // a whole page lies above the new break; the page containing a partially
+    // shrunk break stays mapped because part of it is still valid.
+    if (requested < space.brk_current) {
+        vaddr_t first = 0;
+        vaddr_t last = 0;
+        if (!align_up_page(requested, first) || !align_up_page(space.brk_current, last))
+            return false;
+        for (vaddr_t page = first; page < last; page += PAGE_SIZE) {
             const paddr_t physical = unmap_page(space, page);
             if (physical) pmm::free_page(physical);
         }
     }
-    space.brk_current = target;
-    result = target;
+    space.brk_current = requested;
+    result = requested;
     return true;
 }
 
 bool mmap(AddressSpace& space, vaddr_t hint, usize length, u32 prot, u32 flags,
           vaddr_t& result) {
     (void)hint;
-    (void)flags;
     if (!space.root || !length) return false;
+    // Only anonymous private mappings are implemented. Reject unsupported
+    // permission or flag bits instead of silently ignoring them.
+    if ((prot & ~PROT_ALLOWED) != 0) return false;
+    if ((flags & MAP_ANONYMOUS) == 0 || (flags & ~MAP_ALLOWED) != 0) return false;
     if (length > ~static_cast<u64>(0) - (PAGE_SIZE - 1)) return false;
     const u64 aligned = align_up(static_cast<u64>(length), PAGE_SIZE);
     if (space.mmap_current > space.mmap_limit
         || aligned > space.mmap_limit - space.mmap_current) return false;
 
+    // On x86-64 a writable or executable page is also readable, so only
+    // PROT_NONE (prot == 0) produces a non-readable mapping.
+    const bool readable = prot != 0;
     const bool writable = (prot & PROT_WRITE) != 0;
     const bool executable = (prot & PROT_EXEC) != 0;
     if (space.mapping_count) {
         UserMapping& last = space.mappings[space.mapping_count - 1];
         if (last.end == space.mmap_current
-            && last.writable == writable && last.executable == executable) {
+            && last.readable == readable && last.writable == writable
+            && last.executable == executable) {
             result = space.mmap_current;
             last.end += aligned;
             space.mmap_current += aligned;
@@ -292,6 +321,7 @@ bool mmap(AddressSpace& space, vaddr_t hint, usize length, u32 prot, u32 flags,
     UserMapping& mapping = space.mappings[space.mapping_count++];
     mapping.start = space.mmap_current;
     mapping.end = mapping.start + aligned;
+    mapping.readable = readable;
     mapping.writable = writable;
     mapping.executable = executable;
     result = mapping.start;
@@ -308,10 +338,11 @@ bool handle_fault(AddressSpace& space, vaddr_t address, bool write) {
         if (write && !(entry & PAGE_WRITABLE)) return false;
         return true;
     }
+    bool readable = false;
     bool writable = false;
     bool executable = false;
-    if (!anonymous_page(space, page, writable, executable)) return false;
-    if (write && !writable) return false;
+    if (!anonymous_page(space, page, readable, writable, executable)) return false;
+    if (write ? !writable : !readable) return false;
     return allocate_page(space, page, writable, executable);
 }
 
@@ -322,9 +353,10 @@ bool contains(const AddressSpace& space, vaddr_t address, usize size) {
     const vaddr_t end = address + size;
     for (vaddr_t page = address & ~(static_cast<vaddr_t>(PAGE_SIZE) - 1); page < end; page += PAGE_SIZE) {
         if (page_entry(space, page) & PAGE_PRESENT) continue;
+        bool readable = false;
         bool writable = false;
         bool executable = false;
-        if (!anonymous_page(space, page, writable, executable)) return false;
+        if (!anonymous_page(space, page, readable, writable, executable)) return false;
     }
     return true;
 }

@@ -334,6 +334,37 @@ static bool process_spawn_argv(usize) {
     return mm::pmm::used_bytes() == baseline;
 }
 
+// The mem program exercises brk/mmap through the syscall and page-fault paths,
+// including invalid flag/prot requests and bad user pointers. Repeating it
+// proves that every user page, page table and kernel stack is reclaimed.
+static bool process_spawn_mem(usize) {
+    using nord::arch::scheduler::current_id;
+    using nord::arch::scheduler::wait;
+
+    if (current_id() == 0) return true;
+    process::install_builtins();
+
+    const char* argv[] = {"mem", nullptr};
+    const char* envp[] = {nullptr};
+
+    u32 pid = 0;
+    i32 status = -1;
+    u32 child = 0;
+    if (!process::spawn("mem", argv, envp, pid) || !pid) return false;
+    if (!wait(static_cast<i32>(pid), status, child) || child != pid || status != 0)
+        return false;
+
+    const u64 baseline = mm::pmm::used_bytes();
+    for (usize i = 0; i < 2; ++i) {
+        if (!process::spawn("mem", argv, envp, pid) || !pid) return false;
+        status = -1;
+        child = 0;
+        if (!wait(static_cast<i32>(pid), status, child) || child != pid || status != 0)
+            return false;
+    }
+    return mm::pmm::used_bytes() == baseline;
+}
+
 namespace {
 
 constexpr u64 SLEEP_TEST_MS = 30;
@@ -917,6 +948,171 @@ static bool address_space_user_memory(usize) {
     return ok;
 }
 
+// brk() must remember the exact byte address. Growing the heap alone allocates
+// no physical pages, and shrinking only releases pages that lie entirely above
+// the new break so neighbouring regions are never touched.
+static bool address_space_brk_semantics(usize) {
+    using namespace nord::mm::address_space;
+
+    AddressSpace space;
+    if (!create(space)) return false;
+    auto fail = [&]() {
+        destroy(space);
+        return false;
+    };
+
+    vaddr_t base = 0;
+    if (!brk(space, 0, base) || base != space.brk_start) return fail();
+
+    const u64 before_grow = mm::pmm::used_bytes();
+    const vaddr_t unaligned = base + PAGE_SIZE + 123;
+    vaddr_t got = 0;
+    if (!brk(space, unaligned, got) || got != unaligned) return fail();
+    if (mm::pmm::used_bytes() != before_grow) return fail();
+
+    // Querying returns the exact byte, not a page-rounded value.
+    if (!brk(space, 0, got) || got != unaligned) return fail();
+
+    const u64 pattern = 0x1122334455667788ULL;
+    if (!copy_to_user(space, base, &pattern, sizeof(pattern))) return fail();
+    if (!copy_to_user(space, base + PAGE_SIZE, &pattern, sizeof(pattern))) return fail();
+
+    // Shrinking into the first page releases only the fully covered page.
+    const vaddr_t partial = base + 1;
+    if (!brk(space, partial, got) || got != partial) return fail();
+    if (!brk(space, 0, got) || got != partial) return fail();
+    if (contains(space, base + PAGE_SIZE, 1)) return fail();
+    u64 value = 0;
+    if (!copy_from_user(space, &value, base, sizeof(value)) || value != pattern)
+        return fail();
+
+    // Re-growing the heap materializes fresh zero-filled pages.
+    if (!brk(space, unaligned, got) || got != unaligned) return fail();
+    value = ~static_cast<u64>(0);
+    if (!copy_from_user(space, &value, base + PAGE_SIZE, sizeof(value)) || value != 0)
+        return fail();
+
+    // Out-of-range and overflow requests are rejected without moving the break.
+    vaddr_t ignored = 0;
+    if (brk(space, space.brk_start - 1, ignored)) return fail();
+    if (brk(space, space.brk_limit + 1, ignored)) return fail();
+    if (brk(space, ~static_cast<vaddr_t>(0), ignored)) return fail();
+    if (!brk(space, 0, got) || got != unaligned) return fail();
+
+    destroy(space);
+    return true;
+}
+
+// mmap() permissions are enforced before and after a page is materialized:
+// read-only pages reject writes, PROT_NONE rejects every access and allocates
+// nothing, and unsupported prot/flag bits are rejected rather than ignored.
+static bool address_space_mmap_protections(usize) {
+    using namespace nord::mm::address_space;
+
+    AddressSpace space;
+    if (!create(space)) return false;
+    auto fail = [&]() {
+        destroy(space);
+        return false;
+    };
+
+    vaddr_t read_only = 0;
+    const u64 before_map = mm::pmm::used_bytes();
+    u64 value = 0;
+    if (!mmap(space, 0, PAGE_SIZE, 1, 0x22, read_only)) return fail();
+    // Creating the mapping must not allocate a physical page yet.
+    if (mm::pmm::used_bytes() != before_map) return fail();
+    // A write before the page exists is rejected without materializing it.
+    value = 0x12345678;
+    if (copy_to_user(space, read_only, &value, sizeof(value))) return fail();
+    if (mm::pmm::used_bytes() != before_map) return fail();
+    // The first read materializes a zero-filled read-only page.
+    value = ~static_cast<u64>(0);
+    if (!copy_from_user(space, &value, read_only, sizeof(value)) || value != 0)
+        return fail();
+    if (mm::pmm::used_bytes() <= before_map) return fail();
+    if (copy_to_user(space, read_only, &value, sizeof(value))) return fail();
+    if (handle_fault(space, read_only, true)) return fail();
+    value = ~static_cast<u64>(0);
+    if (!copy_from_user(space, &value, read_only, sizeof(value)) || value != 0)
+        return fail();
+
+    vaddr_t none = 0;
+    if (!mmap(space, 0, PAGE_SIZE, 0, 0x22, none)) return fail();
+    const u64 before_none = mm::pmm::used_bytes();
+    value = 0;
+    if (handle_fault(space, none, false)) return fail();
+    if (handle_fault(space, none, true)) return fail();
+    if (copy_from_user(space, &value, none, sizeof(value))) return fail();
+    if (copy_to_user(space, none, &value, sizeof(value))) return fail();
+    if (mm::pmm::used_bytes() != before_none) return fail();
+
+    vaddr_t executable = 0;
+    if (!mmap(space, 0, PAGE_SIZE, 4, 0x22, executable)) return fail();
+    if (!handle_fault(space, executable, false)) return fail();
+
+    vaddr_t bad = 0;
+    if (mmap(space, 0, PAGE_SIZE, 8, 0x22, bad)) return fail();
+    if (mmap(space, 0, PAGE_SIZE, 0x80000000u, 0x22, bad)) return fail();
+    if (mmap(space, 0, PAGE_SIZE, 3, 0x00, bad)) return fail();
+    if (mmap(space, 0, PAGE_SIZE, 3, 0x01, bad)) return fail();
+    if (mmap(space, 0, PAGE_SIZE, 3, 0x23, bad)) return fail();
+    if (mmap(space, 0, PAGE_SIZE, 3, 0x22 | 0x8000, bad)) return fail();
+
+    u64 probe = 0;
+    if (copy_from_user(space, &probe, space.user_base - 1, 1)) return fail();
+    if (copy_to_user(space, space.user_limit, &probe, 1)) return fail();
+    if (copy_from_user(space, &probe, space.user_base, 1)) return fail();
+    if (handle_fault(space, space.user_base, false)) return fail();
+    if (handle_fault(space, space.user_limit, true)) return fail();
+
+    destroy(space);
+    return true;
+}
+
+// Repeated brk grow/shrink cycles and fresh address spaces with touched mmap
+// pages must return the PMM to the same level once the space is destroyed.
+static bool address_space_reclaim(usize) {
+    using namespace nord::mm::address_space;
+
+    u64 baseline = 0;
+    for (usize cycle = 0; cycle < 3; ++cycle) {
+        AddressSpace space;
+        if (!create(space)) return false;
+        bool ok = true;
+
+        vaddr_t base = 0;
+        if (!brk(space, 0, base)) ok = false;
+        for (usize round = 0; ok && round < 4; ++round) {
+            vaddr_t got = 0;
+            if (!brk(space, base + 4 * PAGE_SIZE, got) || got != base + 4 * PAGE_SIZE)
+                ok = false;
+            for (usize page = 0; ok && page < 4; ++page) {
+                const u64 value = 0xA5A5000000000000ULL | (cycle << 8) | (round << 4) | page;
+                if (!copy_to_user(space, base + page * PAGE_SIZE, &value, sizeof(value)))
+                    ok = false;
+            }
+            if (ok && (!brk(space, base, got) || got != base)) ok = false;
+        }
+
+        vaddr_t mapping = 0;
+        for (usize round = 0; ok && round < 4; ++round) {
+            if (!mmap(space, 0, PAGE_SIZE, 3, 0x22, mapping)) {
+                ok = false;
+                break;
+            }
+            const u64 value = 0xDEADBEEF00000000ULL | round;
+            if (!copy_to_user(space, mapping, &value, sizeof(value))) ok = false;
+        }
+
+        destroy(space);
+        if (!ok) return false;
+        if (cycle == 0) baseline = mm::pmm::used_bytes();
+        else if (mm::pmm::used_bytes() != baseline) return false;
+    }
+    return true;
+}
+
 namespace {
 
 // Setting RSP to an invalid value makes the CPU fault while trying to push
@@ -952,6 +1148,7 @@ static bool register_once = []() -> bool {
     TestSuite::register_test("scheduler_many_tasks", 1, &scheduler_many_tasks);
     TestSuite::register_test("process_lifecycle", 2, &process_lifecycle);
     TestSuite::register_test("process_spawn_argv", 1, &process_spawn_argv);
+    TestSuite::register_test("process_spawn_mem", 1, &process_spawn_mem);
     TestSuite::register_test("scheduler_sleep_wake", 2, &scheduler_sleep_wake);
     TestSuite::register_test("ipc_blocking_receive", 1, &ipc_blocking_receive);
     TestSuite::register_test("nvmfs_node_capacity", 1, &nvmfs_node_capacity);
@@ -964,6 +1161,9 @@ static bool register_once = []() -> bool {
     TestSuite::register_test("keyboard_read_char_blocking", 2, &keyboard_read_char_blocking);
     TestSuite::register_test("address_space_copy_invalid", 3, &address_space_copy_invalid);
     TestSuite::register_test("address_space_user_memory", 2, &address_space_user_memory);
+    TestSuite::register_test("address_space_brk_semantics", 2, &address_space_brk_semantics);
+    TestSuite::register_test("address_space_mmap_protections", 2, &address_space_mmap_protections);
+    TestSuite::register_test("address_space_reclaim", 2, &address_space_reclaim);
     g_tests_registered = true;
     return true;
 }();

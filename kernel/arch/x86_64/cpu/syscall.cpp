@@ -133,6 +133,12 @@ void dispatch(Registers* registers) {
             length = hint;
             hint = 0;
         }
+        // prot and flags are 32-bit ABI values; reject instead of silently
+        // truncating any unsupported high bits.
+        if (registers->rdx > 0xFFFFFFFFULL || registers->r10 > 0xFFFFFFFFULL) {
+            registers->rax = static_cast<u64>(-1);
+            return;
+        }
         vaddr_t result = 0;
         if (!mm::address_space::mmap(*space, hint, length,
                                      static_cast<u32>(registers->rdx),

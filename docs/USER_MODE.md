@@ -71,13 +71,20 @@ heap followed by an anonymous `mmap` region. Both regions are demand-paged:
 the kernel records the range and permissions, and the first access to a page
 raises `#PF`, which allocates a zero-filled page and retries the instruction.
 
-`brk` moves the program break within `[brk_start, brk_limit]`. `brk(0)` returns
-the current break. Growing the break only extends the range; shrinking it
-unmaps and frees the pages above the new break. `mmap` allocates anonymous
-pages only: `PROT_WRITE` (`2`) and `PROT_EXEC` (`4`) are honored, the address
-hint and flags are accepted for ABI compatibility, and `fd`/`offset` are not
-used. `mmap(length)` with the length in `RDI` and a zero `RSI` is also accepted.
-Both calls return `-1` when the request lies outside the process slot.
+`brk` moves the program break within `[brk_start, brk_limit]` and remembers the
+exact byte requested; `brk(0)` returns that exact break. Growing the break only
+extends the range and allocates nothing until a page is touched. Shrinking it
+unmaps and frees pages that lie entirely above the new break, while the page
+containing a partially shrunk break stays mapped. `mmap` allocates anonymous
+pages only: `PROT_READ` (`1`), `PROT_WRITE` (`2`) and `PROT_EXEC` (`4`) are
+honored, and `PROT_NONE` (`0`) creates an inaccessible mapping that never
+materializes a page. A read-only mapping rejects writes, and unsupported
+`PROT_*` or flag bits are rejected with `-1` instead of being ignored. The
+`flags` argument must contain `MAP_ANONYMOUS` (`0x20`) and may contain
+`MAP_PRIVATE` (`0x02`); the address hint is accepted for ABI compatibility and
+`fd`/`offset` are not used. `mmap(length)` with the length in `RDI` and a zero
+`RSI` is also accepted. Both calls return `-1` when the request lies outside the
+process slot or violates the checks above.
 
 `copy_from_user` and `copy_to_user` validate every page before touching it,
 resolve demand-zero pages through the same fault path, enforce write access for

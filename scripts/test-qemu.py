@@ -19,11 +19,11 @@ def read_log(path):
         return ""
 
 
-def wait_for_log(process, path, text, timeout=20):
+def wait_for_log(process, path, text, timeout=20, start=0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         log = read_log(path)
-        if text in log:
+        if text in log[start:]:
             return log
         if process.poll() is not None:
             raise RuntimeError(f"QEMU exited early while waiting for {text!r}\n{log}")
@@ -90,11 +90,24 @@ def start_qemu(iso, disk, serial_path, monitor_path):
         raise RuntimeError("QEMU monitor did not become available")
 
     greeting = bytearray()
+    deadline = time.monotonic() + 10
     while b"(qemu)" not in greeting:
+        if time.monotonic() >= deadline:
+            process.terminate()
+            raise RuntimeError("QEMU monitor did not send its greeting")
         try:
-            greeting.extend(monitor.recv(4096))
+            chunk = monitor.recv(4096)
         except TimeoutError:
+            if process.poll() is not None:
+                raise RuntimeError("QEMU exited before the monitor greeting")
             continue
+        except OSError as error:
+            process.terminate()
+            raise RuntimeError(f"QEMU monitor failed before its greeting: {error}") from error
+        if not chunk:
+            process.terminate()
+            raise RuntimeError("QEMU monitor closed before its greeting")
+        greeting.extend(chunk)
     return process, monitor
 
 
@@ -142,11 +155,15 @@ def main():
 
             # Syscalls 13/14 coverage: the mem program grows the brk heap and
             # touches anonymous mmap pages, which exercises the user page-fault
-            # path, then exits with status 0.
+            # path. Wait for the success marker first, then independently wait
+            # for the shell to reap the child with status 0; the child must not
+            # merely print the marker and hang or die later.
             send_line(monitor, "spawn mem")
-            mem_log = wait_for_log(process, log, "C.O.N.D.R user memory: brk/mmap ok")
-            if "exit status=0" not in mem_log:
-                raise RuntimeError(f"user brk/mmap program failed\n{mem_log}")
+            mem_marker = "C.O.N.D.R user memory: brk/mmap ok"
+            mem_log = wait_for_log(process, log, mem_marker, timeout=30)
+            marker_end = mem_log.index(mem_marker) + len(mem_marker)
+            mem_log = wait_for_log(process, log, "exit status=0",
+                                   timeout=30, start=marker_end)
 
             # Syscall 8 coverage: launch the keyboard demo on demand. It takes
             # focus, reads five characters one at a time and echoes them back.
@@ -188,7 +205,7 @@ def main():
             if "NVMFS check: 6 passed" not in checks:
                 raise RuntimeError(f"NVMFS self-test failed\n{checks}")
             send_line(monitor, "test")
-            wait_for_log(process, log, "[test] All tests passed!")
+            wait_for_log(process, log, "[test] All tests passed!", timeout=120)
 
             # Deliberate kernel-stack exhaustion must be reported through the
             # double-fault IST handler and halt the machine, not reset it.

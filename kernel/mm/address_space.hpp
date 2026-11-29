@@ -5,9 +5,12 @@ namespace nord::mm::address_space {
 
 // A demand-paged anonymous mapping created by mmap(). The kernel records the
 // permissions here and materializes zero-filled pages on the first fault.
+// `readable` is false only for PROT_NONE mappings; on x86 PROT_WRITE and
+// PROT_EXEC also imply read access.
 struct UserMapping {
     vaddr_t start;
     vaddr_t end;
+    bool readable;
     bool writable;
     bool executable;
 };
@@ -49,13 +52,17 @@ bool allocate_page(AddressSpace& space, vaddr_t virtual_address,
 // Changes the permissions of an existing 4 KiB user mapping.
 bool protect_page(AddressSpace& space, vaddr_t virtual_address,
                   bool writable, bool executable);
-// Adjusts the program break. A null `requested` address queries the current
-// break. Returns false when the new break lies outside [brk_start, brk_limit].
+// Adjusts the program break to the exact `requested` address (no rounding).
+// A null `requested` address queries the current break. Page granularity is
+// applied only when pages are materialized or released. Returns false when the
+// new break lies outside [brk_start, brk_limit].
 bool brk(AddressSpace& space, vaddr_t requested, vaddr_t& result);
 // Creates a demand-paged anonymous mapping of at least `length` bytes.
-// `hint` and `flags` are accepted for ABI compatibility; anonymous pages are
-// always placed in the private mmap region. `prot` uses the usual PROT_*
-// bits (PROT_WRITE = 2, PROT_EXEC = 4).
+// `hint` is accepted for ABI compatibility; anonymous pages are always placed
+// in the private mmap region. `prot` uses the usual PROT_* bits (PROT_READ = 1,
+// PROT_WRITE = 2, PROT_EXEC = 4; PROT_NONE = 0). `flags` must contain
+// MAP_ANONYMOUS (0x20) and may contain MAP_PRIVATE (0x02); unsupported prot or
+// flag bits are rejected instead of being ignored.
 bool mmap(AddressSpace& space, vaddr_t hint, usize length, u32 prot, u32 flags,
           vaddr_t& result);
 // Initializes the program break after the ELF image has been mapped. The

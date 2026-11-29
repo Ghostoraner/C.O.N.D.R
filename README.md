@@ -63,7 +63,7 @@ and UEFI systems.
 
 - Two-slot NVMFS snapshot mechanism with CRC persistence over block devices
 
-- Kernel-level automated unit testing framework (`kernel/test/`) covering PMM and heap boundary cases, address spaces and `brk`/`mmap` demand paging, scheduler growth and blocking sleep, process lifecycle and reclamation, NVMFS registry growth, IPC queue saturation and blocking receive, snapshot corruption rejection, keyboard queue, scalable waiter list, full `read_char` block/wake cycle and focus rules
+- Kernel-level automated unit testing framework (`kernel/test/`) covering PMM and heap boundary cases, address spaces and `brk`/`mmap` demand paging with permission/negative-case and leak checks, scheduler growth and blocking sleep, process lifecycle and reclamation, NVMFS registry growth, IPC queue saturation and blocking receive, snapshot corruption rejection, keyboard queue, scalable waiter list, full `read_char` block/wake cycle and focus rules
 
 - Freestanding command tokenizer with quoted arguments
 
@@ -181,13 +181,17 @@ or a PIT deadline expires; no syscall busy-waits for its wakeup.
 The kernel builds the System V AMD64 initial stack (`argc`, `argv`, `envp`, and
 an auxv ending in `AT_NULL`) before entering Ring 3.
 
-`brk` and `mmap` manage a private demand-paged user region. The first access to
-a page raises a page fault; the kernel allocates a zero-filled page, applies the
-mapping permissions and retries the instruction. `copy_from_user` and
-`copy_to_user` walk the current address space, resolve demand-zero pages and
-enforce write access, so an invalid pointer returns an error instead of
-faulting the kernel. The built-in `mem` program exercises this path; run it with
-`spawn mem`.
+`brk` and `mmap` manage a private demand-paged user region. `brk` keeps the
+exact requested byte address and only page-aligns physical allocation and
+release; shrinking frees only pages fully above the new break. `mmap` honors
+`PROT_READ`, `PROT_WRITE`, `PROT_EXEC` and `PROT_NONE`, enforces read-only and
+inaccessible mappings, and rejects unsupported `PROT_*`/flag bits. The first
+access to a page raises a page fault; the kernel allocates a zero-filled page,
+applies the mapping permissions and retries the instruction. `copy_from_user`
+and `copy_to_user` walk the current address space, resolve demand-zero pages and
+enforce access rights, so an invalid pointer returns an error instead of
+faulting the kernel. The built-in `mem` program exercises this path, including
+negative cases; run it with `spawn mem`.
 
 The `kbd-demo` program (`user/kbd_demo.asm`) shows the flow: it takes focus,
 reads five characters, echoes them, and returns focus to the console. It is not
@@ -257,7 +261,7 @@ x86, написанная на freestanding C++23 и NASM. Загружаетс�
 * Спинлоки с отключением вытеснения вокруг PMM, NVMFS и состояния IPC; каждое IPC-соединение получает собственную пару endpoint'ов
 * Абстракция блочных устройств (`BlockDevice`) с регистрацией драйвера VirtIO-blk
 * Двухслотовый механизм снапшотов NVMFS с защитой CRC поверх блочного слоя
-* Модуль автоматического юнит-тестирования ядра (`kernel/test/`) для граничных случаев PMM и кучи, адресных пространств и demand paging `brk`/`mmap`, роста планировщика и блокирующего сна, жизненного цикла и освобождения процессов, роста NVMFS, переполнения очередей IPC и блокирующего приёма, отказа от повреждённых снапшотов, очереди клавиатуры, масштабируемого списка ожидания, полного цикла блокировки/пробуждения `read_char` и правил фокуса
+* Модуль автоматического юнит-тестирования ядра (`kernel/test/`) для граничных случаев PMM и кучи, адресных пространств и demand paging `brk`/`mmap` с проверкой прав, негативных случаев и утечек, роста планировщика и блокирующего сна, жизненного цикла и освобождения процессов, роста NVMFS, переполнения очередей IPC и блокирующего приёма, отказа от повреждённых снапшотов, очереди клавиатуры, масштабируемого списка ожидания, полного цикла блокировки/пробуждения `read_char` и правил фокуса
 * Freestanding-токенизатор команд с поддержкой аргументов в кавычках
 
 ## Сборка и запуск
@@ -373,12 +377,17 @@ User-программы входят в ядро через `int 0x80`. Номе
 терминатором `AT_NULL`) перед переходом в Ring 3.
 
 `brk` и `mmap` управляют приватной пользовательской памятью по требованию.
+`brk` хранит точную запрошенную границу и выравнивает по страницам только
+физическое выделение и освобождение; при уменьшении освобождаются лишь
+страницы, целиком лежащие выше новой границы. `mmap` поддерживает
+`PROT_READ`, `PROT_WRITE`, `PROT_EXEC` и `PROT_NONE`, запрещает запись в
+read-only отображения и отклоняет неподдерживаемые биты `PROT_*`/flags.
 Первое обращение к странице вызывает page fault; ядро выделяет заполненную
 нулями страницу, применяет права отображения и повторяет инструкцию.
 `copy_from_user` и `copy_to_user` обходят адресное пространство, материализуют
-страницы `brk`/`mmap` и проверяют право записи, поэтому неверный указатель
+страницы `brk`/`mmap` и проверяют права доступа, поэтому неверный указатель
 возвращает ошибку, а не роняет ядро. Встроенная программа `mem` проверяет этот
-путь; запусти её командой `spawn mem`.
+путь, включая негативные случаи; запусти её командой `spawn mem`.
 
 Программа `kbd-demo` (`user/kbd_demo.asm`) показывает весь сценарий: берёт
 фокус, читает пять символов, повторяет их и возвращает фокус консоли. Она не
