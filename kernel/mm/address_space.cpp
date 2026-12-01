@@ -120,6 +120,26 @@ static bool resolve_page(AddressSpace& space, vaddr_t page, bool write) {
     return allocate_page(space, page, writable, executable);
 }
 
+// Materializes every page covered by a user-copy range before any bytes are
+// transferred. A permission or allocation failure on a later page therefore
+// cannot leave a partially written destination (or a partially consumed
+// source) behind.
+static bool resolve_range(AddressSpace& space, vaddr_t address, usize size, bool write) {
+    while (size) {
+        const vaddr_t page = align_down(address, PAGE_SIZE);
+        if (!resolve_page(space, page, write)) return false;
+        const u64 entry = page_entry(space, page);
+        if (!(entry & PAGE_PRESENT)) return false;
+        if (write && !(entry & PAGE_WRITABLE)) return false;
+        const usize offset = address & (PAGE_SIZE - 1);
+        usize chunk = PAGE_SIZE - offset;
+        if (chunk > size) chunk = size;
+        address += chunk;
+        size -= chunk;
+    }
+    return true;
+}
+
 static bool pte_allows(u64 entry, FaultAccess access) {
     if (!(entry & PAGE_PRESENT)) return false;
     switch (access) {
@@ -384,12 +404,14 @@ bool contains(const AddressSpace& space, vaddr_t address, usize size) {
 bool copy_to_user(const AddressSpace& space, vaddr_t destination,
                   const void* source, usize size) {
     if (!source) return size == 0;
+    // contains() validates the complete range first, including the end-address
+    // overflow check and rejection of kernel or non-user addresses.
     if (!contains(space, destination, size)) return false;
     AddressSpace& mutable_space = const_cast<AddressSpace&>(space);
+    if (!resolve_range(mutable_space, destination, size, true)) return false;
     const auto* input = static_cast<const u8*>(source);
     while (size) {
         const vaddr_t page_address = destination & ~(static_cast<vaddr_t>(PAGE_SIZE) - 1);
-        if (!resolve_page(mutable_space, page_address, true)) return false;
         const u64 entry = page_entry(space, page_address);
         if (!(entry & PAGE_PRESENT) || !(entry & PAGE_WRITABLE)) return false;
         const usize offset = destination & (PAGE_SIZE - 1);
@@ -410,10 +432,10 @@ bool copy_from_user(const AddressSpace& space, void* destination,
     if (!destination) return size == 0;
     if (!contains(space, source, size)) return false;
     AddressSpace& mutable_space = const_cast<AddressSpace&>(space);
+    if (!resolve_range(mutable_space, source, size, false)) return false;
     auto* output = static_cast<u8*>(destination);
     while (size) {
         const vaddr_t page_address = source & ~(static_cast<vaddr_t>(PAGE_SIZE) - 1);
-        if (!resolve_page(mutable_space, page_address, false)) return false;
         const u64 entry = page_entry(space, page_address);
         if (!(entry & PAGE_PRESENT)) return false;
         const usize offset = source & (PAGE_SIZE - 1);

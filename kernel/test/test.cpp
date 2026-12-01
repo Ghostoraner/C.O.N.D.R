@@ -1,6 +1,7 @@
 #include <test/test.hpp>
 #include <arch/x86_64/dev/keyboard.hpp>
 #include <arch/x86_64/dev/timer.hpp>
+#include <arch/x86_64/cpu/isr.hpp>
 #include <arch/x86_64/cpu/nx.hpp>
 #include <arch/x86_64/cpu/scheduler.hpp>
 #include <fs/nvmfs.hpp>
@@ -19,11 +20,11 @@ namespace nord::test {
 // Static global variables
 static bool g_tests_registered = false;
 static usize g_test_count = 0;
-static TestInfo g_tests[32];
+static TestInfo g_tests[40];
 
 bool TestSuite::register_test(const char* name, usize iterations, bool (*fn)(usize)) {
     if (g_tests_registered) return false;
-    if (g_test_count >= 32) return false;
+    if (g_test_count >= 40) return false;
     TestInfo& info = g_tests[g_test_count];
     info.name = name;
     info.iterations = iterations;
@@ -1165,6 +1166,140 @@ static bool address_space_reclaim(usize) {
 
 namespace {
 
+constexpr usize TEST_PAGE = 4096;
+
+} // namespace
+
+// Both halves of a transfer that crosses a page boundary must be reachable
+// before any data is moved; here both pages are writable and readable.
+static bool address_space_copy_page_boundaries(usize) {
+    using namespace nord::mm::address_space;
+
+    AddressSpace space;
+    if (!create(space)) return false;
+    auto fail = [&]() {
+        destroy(space);
+        return false;
+    };
+
+    vaddr_t mapping = 0;
+    if (!mmap(space, 0, 2 * TEST_PAGE, 3, 0x22, mapping)) return fail();
+
+    const vaddr_t split = mapping + TEST_PAGE - 4;
+    const u64 pattern = 0x0123456789ABCDEFULL;
+    if (!copy_to_user(space, split, &pattern, sizeof(pattern))) return fail();
+
+    u64 value = 0;
+    if (!copy_from_user(space, &value, split, sizeof(value)) || value != pattern)
+        return fail();
+
+    // Each page must have received exactly the bytes that belong to it.
+    u32 first = 0;
+    u32 second = 0;
+    if (!copy_from_user(space, &first, mapping + TEST_PAGE - 4, sizeof(first))
+        || first != static_cast<u32>(pattern)) return fail();
+    if (!copy_from_user(space, &second, mapping + TEST_PAGE, sizeof(second))
+        || second != static_cast<u32>(pattern >> 32)) return fail();
+
+    destroy(space);
+    return true;
+}
+
+// Multi-page copies are rejected atomically: when a later page is missing,
+// read-only, or the range overflows, no earlier page may be modified.
+static bool address_space_copy_rejections(usize) {
+    using namespace nord::mm::address_space;
+
+    AddressSpace space;
+    if (!create(space)) return false;
+    auto fail = [&]() {
+        destroy(space);
+        return false;
+    };
+
+    vaddr_t single = 0;
+    if (!mmap(space, 0, TEST_PAGE, 3, 0x22, single)) return fail();
+
+    const vaddr_t tail = single + TEST_PAGE - 8;
+    const u64 initial = 0x1122334455667788ULL;
+    if (!copy_to_user(space, tail, &initial, sizeof(initial))) return fail();
+
+    // A write that would continue into the unmapped page after the mapping is
+    // rejected before the first page is touched.
+    vaddr_t attempt = single + TEST_PAGE - 4;
+    const u64 replacement = 0xAABBCCDDEEFF0011ULL;
+    if (copy_to_user(space, attempt, &replacement, sizeof(replacement))) return fail();
+    u64 check = 0;
+    if (!copy_from_user(space, &check, tail, sizeof(check)) || check != initial)
+        return fail();
+
+    // A read crossing into the same unmapped page is rejected without
+    // modifying the kernel destination buffer.
+    const u64 sentinel = 0xDEADBEEFCAFEBABEULL;
+    check = sentinel;
+    if (copy_from_user(space, &check, attempt, sizeof(check))) return fail();
+    if (check != sentinel) return fail();
+
+    // Reading a wholly unmapped page is rejected.
+    if (copy_from_user(space, &check, single + TEST_PAGE, sizeof(check))) return fail();
+
+    // A write to a read-only mapping is rejected both before and after the
+    // page has been materialized by a read.
+    vaddr_t read_only = 0;
+    if (!mmap(space, 0, TEST_PAGE, 1, 0x22, read_only)) return fail();
+    if (copy_to_user(space, read_only, &replacement, sizeof(replacement))) return fail();
+    check = ~static_cast<u64>(0);
+    if (!copy_from_user(space, &check, read_only, sizeof(check)) || check != 0)
+        return fail();
+    if (copy_to_user(space, read_only, &replacement, sizeof(replacement))) return fail();
+
+    // An end address that would overflow the user range is rejected.
+    const vaddr_t near_limit = space.user_limit - 4;
+    if (copy_from_user(space, &check, near_limit, sizeof(check))) return fail();
+    if (copy_to_user(space, near_limit, &replacement, sizeof(replacement))) return fail();
+    if (copy_from_user(space, &check, ~static_cast<vaddr_t>(0) - 3, sizeof(check)))
+        return fail();
+
+    destroy(space);
+    return true;
+}
+
+// A page fault at a demand-zero user address must only be resolved when it was
+// taken from Ring 3. The same address faulted from kernel mode stays unmapped.
+static bool address_space_kernel_fault_guard(usize) {
+    using namespace nord::mm::address_space;
+
+    AddressSpace space;
+    if (!create(space)) return false;
+    auto fail = [&]() {
+        destroy(space);
+        return false;
+    };
+
+    vaddr_t mapping = 0;
+    if (!mmap(space, 0, TEST_PAGE, 3, 0x22, mapping)) return fail();
+
+    const u64 before = mm::pmm::used_bytes();
+    // Kernel CS (RPL 0), write fault into a valid user demand region.
+    if (nord::arch::try_handle_user_page_fault(&space, 0x08, mapping, 0x02))
+        return fail();
+    if (mm::pmm::used_bytes() != before) return fail();
+
+    // User CS (RPL 3) at the same address is a normal demand fault.
+    if (!nord::arch::try_handle_user_page_fault(&space, 0x23, mapping, 0x02))
+        return fail();
+    if (mm::pmm::used_bytes() == before) return fail();
+
+    u64 value = ~static_cast<u64>(0);
+    if (!copy_from_user(space, &value, mapping, sizeof(value)) || value != 0)
+        return fail();
+
+    destroy(space);
+    return true;
+}
+
+namespace {
+
 // Setting RSP to an invalid value makes the CPU fault while trying to push
 // the exception frame onto that same stack. Delivering the second fault on
 // the broken stack is impossible, so it escalates to #DF and the IST entry
@@ -1215,6 +1350,9 @@ static bool register_once = []() -> bool {
     TestSuite::register_test("address_space_brk_semantics", 2, &address_space_brk_semantics);
     TestSuite::register_test("address_space_mmap_protections", 2, &address_space_mmap_protections);
     TestSuite::register_test("address_space_reclaim", 2, &address_space_reclaim);
+    TestSuite::register_test("address_space_copy_page_boundaries", 2, &address_space_copy_page_boundaries);
+    TestSuite::register_test("address_space_copy_rejections", 2, &address_space_copy_rejections);
+    TestSuite::register_test("address_space_kernel_fault_guard", 2, &address_space_kernel_fault_guard);
     g_tests_registered = true;
     return true;
 }();
