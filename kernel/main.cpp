@@ -4,6 +4,7 @@
 #include <arch/x86_64/cpu/fpu.hpp>
 #include <arch/x86_64/cpu/gdt.hpp>
 #include <arch/x86_64/cpu/idt.hpp>
+#include <arch/x86_64/cpu/isr.hpp>
 #include <arch/x86_64/cpu/nx.hpp>
 #include <arch/x86_64/cpu/pic.hpp>
 #include <arch/x86_64/cpu/scheduler.hpp>
@@ -108,6 +109,7 @@ extern "C" [[noreturn]] void kernel_main() {
     kprintf("[cpu] SYSCALL/SYSRET %s\n", arch::syscall::init() ? "enabled" : "unsupported");
     kprintf("[cpu] NX %s\n", arch::init_nx() ? "enabled" : "unsupported");
     arch::pic::init();
+    arch::idt::set_handler(2, arch::handle_nmi);
     arch::idt::set_handler(3, on_breakpoint);
     arch::idt::allow_user(0x80);
 

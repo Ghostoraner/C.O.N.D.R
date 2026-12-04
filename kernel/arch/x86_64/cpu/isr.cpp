@@ -1,4 +1,5 @@
 #include <arch/x86_64/cpu/idt.hpp>
+#include <arch/x86_64/cpu/gdt.hpp>
 #include <arch/x86_64/cpu/isr.hpp>
 #include <arch/x86_64/cpu/pic.hpp>
 #include <arch/x86_64/cpu/scheduler.hpp>
@@ -37,6 +38,22 @@ static const char* EXCEPTION_NAMES[32] = {
     "Hypervisor Injection", "VMM Communication", "Security Exception", "Reserved",
 };
 
+static u64 g_nmi_count;
+static u64 g_nmi_ist_count;
+
+void handle_nmi(Registers* registers) {
+    __atomic_add_fetch(&g_nmi_count, 1, __ATOMIC_RELAXED);
+    if (gdt::on_nmi_stack(registers))
+        __atomic_add_fetch(&g_nmi_ist_count, 1, __ATOMIC_RELAXED);
+}
+
+u64 nmi_count() { return __atomic_load_n(&g_nmi_count, __ATOMIC_RELAXED); }
+u64 nmi_ist_count() { return __atomic_load_n(&g_nmi_ist_count, __ATOMIC_RELAXED); }
+void reset_nmi_test() {
+    __atomic_store_n(&g_nmi_count, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_nmi_ist_count, 0, __ATOMIC_RELAXED);
+}
+
 extern "C" Registers* isr_dispatch(Registers* r) {
     if (auto fn = idt::handler_for(static_cast<u8>(r->vector))) {
         fn(r);
@@ -51,6 +68,7 @@ extern "C" Registers* isr_dispatch(Registers* r) {
         syscall::dispatch(r);
         return scheduler::schedule(r);
     }
+    if (r->vector == 2) return r;
     if (r->vector < 32) {
         if (r->vector == 3 && idt::handler_for(3)) return r;
         // Demand paging: a not-present fault from user mode inside a brk/mmap

@@ -72,6 +72,14 @@ starts with a fresh standard table. When a task exits, the scheduler closes all
 of its descriptors and releases any open-file descriptions whose last
 reference is gone.
 
+Reading descriptor `0` is blocking, not a kernel-wide spin: the caller is
+parked on the keyboard waiter list while it owns focus. If the caller does not
+own focus when the read starts, or if focus is taken away while it waits, the
+read returns `-EAGAIN` instead of blocking forever. Releasing focus, exiting
+the task, or reaping it clears its waiter and focus ownership, so other tasks
+and the console can continue. The console read path still waits for focus and
+is not aborted by focus changes.
+
 `open` accepts `O_RDONLY` (0), `O_WRONLY` (1), `O_RDWR` (2), `O_CREAT` (0x40),
 `O_EXCL` (0x80), `O_TRUNC` (0x200) and `O_APPEND` (0x400). NVMFS files are the
 only file objects currently supported; directories and other node types are
@@ -86,10 +94,20 @@ At boot the kernel verifies CPUID support for `SYSCALL`/`SYSRET`, sets
 MSR. `MSR_FMASK` clears `IF`, `TF`, `DF`, `NT` and `AC` on entry. The entry
 stub switches from the user stack to the current task's kernel stack, builds
 the same register frame used by the interrupt path, and calls the shared
-dispatcher. On return it uses `SYSRETQ` only when the saved context has the
-user CS/SS, a canonical user RIP/RSP inside the current address space, and
-sanitized RFLAGS; otherwise it falls back to `IRETQ`. The old `int 0x80` gate
-remains enabled for compatibility.
+dispatcher. Before dispatch it rejects a frame whose user CS/SS or canonical
+RIP/RSP is outside the current address space, retiring the task with status
+`128 + 13`. On return it uses `SYSRETQ` only when the saved context still has
+the user CS/SS, a canonical user RIP/RSP inside the current address space, and
+sanitized RFLAGS; an invalid return frame retires the task instead of loading
+it. The old `int 0x80` gate remains enabled for compatibility.
+
+`FMASK` masks normal interrupts but not NMI. The NMI gate therefore uses IST2
+with a dedicated 16 KiB stack, and the entry stub saves the user `RSP` into a
+per-CPU structure before switching stacks. `PerCpu` currently describes only
+CPU 0 (`MAX_CPUS = 1`); there is no SMP scheduling. Adding SMP requires a real
+per-CPU selector (for example an MSR-based GS base), per-CPU TSS/IST stacks,
+and per-CPU syscall state. Until then, all syscall entry state is CPU-local by
+construction only because the kernel runs on one CPU.
 
 ## Spawning programs
 
@@ -186,6 +204,9 @@ Home/End and Delete events are discarded; only `Key::character` events are
 returned. A task must hold keyboard focus (syscall 9) before calling
 `read_char`; otherwise it fails immediately with `-11`. Taking focus flushes
 keys typed earlier for the console, and releasing focus wakes the console.
+Descriptor reads use the same focus rule but return `-EAGAIN` when focus is
+missing at entry or lost while the task is blocked; this is what lets a
+blocked stdin reader exit cleanly instead of pinning the keyboard.
 
 Several tasks may wait at once: each reader registers a waiter node on its own
 kernel stack before blocking, so the list has no fixed capacity and a keypress

@@ -461,17 +461,41 @@ bool init() {
 bool enabled() { return g_syscall_enabled; }
 
 extern "C" Registers* syscall_entry_dispatch(Registers* registers) {
+    auto* space = scheduler::current_address_space();
+    if (space && !user_return_context_valid(*space, *registers)) {
+        scheduler::mark_current_exited(128 + 13);
+        return scheduler::schedule(registers);
+    }
     dispatch(registers);
     return scheduler::schedule(registers);
+}
+
+static bool canonical_address(u64 address) {
+    const u64 high = address >> 47;
+    return high == 0 || high == 0x1FFFFULL;
+}
+
+bool user_return_context_valid(const mm::address_space::AddressSpace& space,
+                               const Registers& frame) {
+    if (frame.cs != gdt::USER_CODE || frame.ss != gdt::USER_DATA) return false;
+    if (!canonical_address(frame.rip) || !canonical_address(frame.rsp)) return false;
+    if (frame.rip < space.user_base || frame.rip >= space.user_limit) return false;
+    if (frame.rsp <= space.user_base || frame.rsp >= space.user_limit) return false;
+    return true;
 }
 
 extern "C" u64 syscall_return_check(Registers* frame) {
     if (!frame) return 0;
     auto* space = scheduler::current_address_space();
     if (!space) return 0;
-    if (frame->cs != gdt::USER_CODE || frame->ss != gdt::USER_DATA) return 0;
-    if (frame->rip < space->user_base || frame->rip >= space->user_limit) return 0;
-    if (frame->rsp <= space->user_base || frame->rsp > space->user_limit) return 0;
+    if (!user_return_context_valid(*space, *frame)) {
+        // SYSRETQ and IRETQ would both fault on this frame. Retire the task
+        // and return a different frame to the entry stub instead.
+        scheduler::mark_current_exited(128 + 13);
+        Registers* next = scheduler::schedule(frame);
+        asm volatile("mov %0, %%rdx" :: "r"(next) : "rdx");
+        return 2;
+    }
     // Never return to Ring 3 with IOPL, NT, VM, RF or AC set. The reserved
     // bit 1 must stay set for architectural RFLAGS compatibility.
     constexpr u64 USER_FLAG_MASK = 0x0000000000000FD7ULL;

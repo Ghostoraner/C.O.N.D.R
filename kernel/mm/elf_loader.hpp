@@ -22,5 +22,7 @@ const u8* args_image(usize& size);
 const u8* mem_image(usize& size);
 const u8* exec_image(usize& size);
 const u8* fds_image(usize& size);
+const u8* sysret_bad_image(usize& size);
+const u8* regs_image(usize& size);
 
 }

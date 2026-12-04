@@ -159,15 +159,21 @@ bool try_get_event(Event& event) {
 }
 
 // Blocks `task` until an event is available to `owner`. `owner` is 0 for the
-// console or the task id of a user program holding focus.
-static Event wait_event(u32 task_id, u32 owner) {
+// console or the task id of a user program holding focus. User reads abort
+// with false when focus is lost, so a process waiting for stdin cannot remain
+// blocked forever after another task takes or releases the keyboard.
+static bool wait_event(u32 task_id, u32 owner, bool abort_on_focus_loss,
+                       Event& event) {
     Waiter waiter{task_id, nullptr};
-    Event event{};
     for (;;) {
-        if (g_focus == owner && try_get_event(event)) return event;
-
         {
             InterruptGuard guard;
+            if (g_focus != owner) {
+                if (abort_on_focus_loss) return false;
+            } else if (try_get_event(event)) {
+                return true;
+            }
+
             // Check and register in one critical section: an IRQ after this
             // point finds the task in the waiter list and wakes it.
             if (g_focus == owner && queue_has_event()) continue;
@@ -182,7 +188,9 @@ static Event wait_event(u32 task_id, u32 owner) {
 }
 
 Event get_event() {
-    return wait_event(scheduler::current_id(), 0);
+    Event event{};
+    while (!wait_event(scheduler::current_id(), 0, false, event)) {}
+    return event;
 }
 
 bool try_getc(char& character) {
@@ -227,7 +235,8 @@ u32 focus_owner() {
 bool read_char_for_task(u32 task_id, char& character) {
     if (!task_id || g_focus != task_id) return false;
     for (;;) {
-        const Event event = wait_event(task_id, task_id);
+        Event event{};
+        if (!wait_event(task_id, task_id, true, event)) return false;
         if (event.key == Key::character) {
             character = event.character;
             return true;

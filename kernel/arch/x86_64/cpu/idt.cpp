@@ -49,6 +49,7 @@ void init() {
         set_gate(static_cast<u8>(v), isr_stub_table[v], 0x8E);
 
     set_gate(3, isr_stub_table[3], 0xEE);
+    set_gate(2, isr_stub_table[2], 0x8E, gdt::NMI_IST);
     set_gate(8, isr_stub_table[8], 0x8E, gdt::DOUBLE_FAULT_IST);
 
     g_pointer.limit = sizeof(g_idt) - 1;

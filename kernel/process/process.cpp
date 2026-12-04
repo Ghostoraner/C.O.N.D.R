@@ -102,6 +102,10 @@ void install_builtins() {
     install_builtin("exec", image, size);
     image = mm::elf_loader::fds_image(size);
     install_builtin("fds", image, size);
+    image = mm::elf_loader::sysret_bad_image(size);
+    install_builtin("sysret-bad", image, size);
+    image = mm::elf_loader::regs_image(size);
+    install_builtin("regs", image, size);
 }
 
 }

@@ -3,8 +3,12 @@ section .text
 
 extern syscall_entry_dispatch
 extern syscall_return_check
-extern g_syscall_stack_top
+extern g_cpu0
 global syscall_entry
+
+%define CPU_SYSCALL_USER_RSP  0
+%define CPU_SYSCALL_STACK_TOP 8
+%define CPU_NMI_PROBE         16
 
 ; Register frame offsets, matching nord::arch::Registers.
 %define R15      0
@@ -31,16 +35,26 @@ global syscall_entry
 %define SS       168
 
 ; SYSCALL does not switch RSP, so the entry stub must move to the current
-; task's kernel stack before touching memory. FMASK clears IF on entry, making
-; the global user-RSP scratch safe on this single-CPU kernel.
+; CPU/task kernel stack before touching memory. The user RSP is saved in the
+; per-CPU area first. NMI is not masked by FMASK, so the NMI gate uses IST2 and
+; cannot touch this user stack or the per-CPU scratch.
 syscall_entry:
-    mov [rel g_syscall_user_rsp], rsp
-    mov rsp, [rel g_syscall_stack_top]
+    mov [rel g_cpu0 + CPU_SYSCALL_USER_RSP], rsp
+
+    ; Test hook: deliver the NMI gate (IST2) in the vulnerable window before
+    ; RSP is switched. The normal path is one compare with a zero flag.
+    cmp qword [rel g_cpu0 + CPU_NMI_PROBE], 0
+    je .switch_stack
+    mov qword [rel g_cpu0 + CPU_NMI_PROBE], 0
+    int 2
+
+.switch_stack:
+    mov rsp, [rel g_cpu0 + CPU_SYSCALL_STACK_TOP]
 
     ; Build the same layout as isr_common. The hardware saved the user RIP in
     ; RCX and the user RFLAGS in R11.
     push qword 0x1B             ; SS = USER_DATA
-    push qword [rel g_syscall_user_rsp]
+    push qword [rel g_cpu0 + CPU_SYSCALL_USER_RSP]
     push r11                    ; RFLAGS
     push qword 0x23             ; CS = USER_CODE
     push rcx                    ; RIP
@@ -66,9 +80,13 @@ syscall_entry:
     mov rdi, rsp
     call syscall_entry_dispatch
     mov rbx, rax
-    mov rdi, rax
+
+.check_return:
+    mov rdi, rbx
     call syscall_return_check
-    test eax, eax
+    cmp rax, 2
+    je .replace_frame
+    test rax, rax
     jz .iret
 
     ; SYSRETQ path. RCX/R11 are part of the syscall ABI and are loaded from
@@ -92,6 +110,17 @@ syscall_entry:
     mov rbx, [rbx + RBX]
     o64 sysret
 
+.replace_frame:
+    mov rbx, rdx
+    test rbx, rbx
+    jz .halt
+    jmp .check_return
+
+.halt:
+    cli
+    hlt
+    jmp .halt
+
 .iret:
     mov rsp, rbx
     pop r15
@@ -112,6 +141,3 @@ syscall_entry:
     add rsp, 16
     iretq
 
-section .bss
-g_syscall_user_rsp:
-    resq 1

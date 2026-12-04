@@ -1,8 +1,11 @@
 #include <test/test.hpp>
 #include <arch/x86_64/dev/keyboard.hpp>
 #include <arch/x86_64/dev/timer.hpp>
+#include <arch/x86_64/cpu/gdt.hpp>
 #include <arch/x86_64/cpu/isr.hpp>
 #include <arch/x86_64/cpu/nx.hpp>
+#include <arch/x86_64/cpu/percpu.hpp>
+#include <arch/x86_64/cpu/syscall.hpp>
 #include <arch/x86_64/cpu/scheduler.hpp>
 #include <fs/fd.hpp>
 #include <fs/nvmfs.hpp>
@@ -22,7 +25,7 @@ namespace nord::test {
 // Static global variables
 static bool g_tests_registered = false;
 static usize g_test_count = 0;
-static TestInfo g_tests[40];
+static TestInfo g_tests[64];
 
 bool TestSuite::register_test(const char* name, usize iterations, bool (*fn)(usize)) {
     if (g_tests_registered) return false;
@@ -858,6 +861,159 @@ static bool keyboard_read_char_blocking(usize) {
     return blocked && injected && reaped && status == 0 && g_kbd_cycle_char == 'z';
 }
 
+namespace {
+
+volatile u64 g_stdin_cycle_started;
+volatile u64 g_stdin_cycle_result;
+volatile bool g_stdin_cycle_expect_eagain;
+
+void stdin_cycle_child() {
+    using namespace nord::arch;
+    using namespace nord::fs;
+
+    auto* table = fd::create(true);
+    if (!table) scheduler::exit_current(1);
+    const u32 self = scheduler::current_id();
+    if (!keyboard::request_focus(self)) {
+        fd::destroy(table);
+        scheduler::exit_current(2);
+    }
+    g_stdin_cycle_started = 1;
+    char character = 0;
+    const i64 result = fd::read(table, 0, &character, 1);
+    g_stdin_cycle_result = static_cast<u64>(result);
+    keyboard::release_focus(self);
+    fd::destroy(table);
+    const bool ok = g_stdin_cycle_expect_eagain
+        ? result == nord::errno::make(nord::errno::EAGAIN)
+        : (result == 1 && character == 'q');
+    scheduler::exit_current(ok ? 0 : 3);
+}
+
+bool wait_for_stdin_child(u32 id, bool& blocked) {
+    namespace scheduler = nord::arch::scheduler;
+    for (u64 spin = 0; spin < 200000 && !g_stdin_cycle_started; ++spin)
+        scheduler::yield();
+    if (!g_stdin_cycle_started) return false;
+    blocked = false;
+    for (u64 spin = 0; spin < 200000 && !blocked; ++spin) {
+        for (usize i = 0; i < scheduler::count(); ++i) {
+            scheduler::TaskInfo info{};
+            if (scheduler::at(i, info) && info.id == id
+                && info.state == scheduler::State::blocked) {
+                blocked = true;
+                break;
+            }
+        }
+        if (!blocked) scheduler::yield();
+    }
+    return blocked;
+}
+
+} // namespace
+
+static bool fd_stdin_semantics(usize) {
+    using nord::arch::keyboard::Event;
+    using nord::arch::keyboard::Key;
+    using nord::arch::scheduler::create;
+    using nord::arch::scheduler::current_id;
+    using nord::arch::scheduler::wait;
+
+    if (current_id() == 0) return true;
+
+    auto* table = nord::fs::fd::create(true);
+    if (!table) return false;
+    char character = 0;
+    const bool no_focus_eagain =
+        nord::fs::fd::read(table, 0, &character, 1)
+        == nord::errno::make(nord::errno::EAGAIN);
+    nord::fs::fd::destroy(table);
+    if (!no_focus_eagain) return false;
+
+    g_stdin_cycle_started = 0;
+    g_stdin_cycle_result = 0;
+    g_stdin_cycle_expect_eagain = false;
+    u32 id = 0;
+    if (!create("stdin-cycle", &stdin_cycle_child, id)) return false;
+    bool blocked = false;
+    if (!wait_for_stdin_child(id, blocked)) {
+        nord::arch::keyboard::release_focus(id);
+        return false;
+    }
+    if (!nord::arch::keyboard::test_inject_event(Event{Key::character, 'q'})) {
+        nord::arch::keyboard::release_focus(id);
+        return false;
+    }
+    i32 status = -1;
+    u32 child = 0;
+    if (!(wait(static_cast<i32>(id), status, child) && child == id && status == 0))
+        return false;
+    if (g_stdin_cycle_result != 1) return false;
+
+    g_stdin_cycle_started = 0;
+    g_stdin_cycle_result = 0;
+    g_stdin_cycle_expect_eagain = true;
+    id = 0;
+    if (!create("stdin-cycle-loss", &stdin_cycle_child, id)) return false;
+    if (!wait_for_stdin_child(id, blocked)) {
+        nord::arch::keyboard::release_focus(id);
+        return false;
+    }
+    if (!nord::arch::keyboard::release_focus(id)) return false;
+    status = -1;
+    child = 0;
+    if (!(wait(static_cast<i32>(id), status, child) && child == id && status == 0))
+        return false;
+    return g_stdin_cycle_result
+        == static_cast<u64>(nord::errno::make(nord::errno::EAGAIN));
+}
+
+static bool syscall_return_context(usize) {
+    using nord::arch::Registers;
+    namespace gdt = nord::arch::gdt;
+    using nord::arch::syscall::syscall_return_check;
+    using nord::arch::syscall::user_return_context_valid;
+
+    mm::address_space::AddressSpace space;
+    if (!mm::address_space::create(space)) return false;
+
+    Registers frame{};
+    frame.cs = gdt::USER_CODE;
+    frame.ss = gdt::USER_DATA;
+    frame.rip = space.user_base + 0x1000;
+    frame.rsp = space.user_base + 0x8000;
+
+    bool ok = user_return_context_valid(space, frame);
+    frame.rip = 0x0000800000000000ULL;
+    ok = ok && !user_return_context_valid(space, frame);
+    frame.rip = space.user_base + 0x1000;
+    frame.rsp = 0x0000800000000000ULL;
+    ok = ok && !user_return_context_valid(space, frame);
+    frame.rsp = space.user_base + 0x8000;
+    frame.rip = space.user_base - 1;
+    ok = ok && !user_return_context_valid(space, frame);
+    frame.rip = space.user_limit;
+    ok = ok && !user_return_context_valid(space, frame);
+    frame.rip = space.user_base + 0x1000;
+    frame.rsp = space.user_base;
+    ok = ok && !user_return_context_valid(space, frame);
+    frame.rsp = space.user_limit;
+    ok = ok && !user_return_context_valid(space, frame);
+    frame.rsp = space.user_base + 0x8000;
+    frame.cs = gdt::KERNEL_CODE;
+    ok = ok && !user_return_context_valid(space, frame);
+    frame.cs = gdt::USER_CODE;
+    frame.ss = gdt::KERNEL_DATA;
+    ok = ok && !user_return_context_valid(space, frame);
+
+    Registers kernel{};
+    ok = ok && syscall_return_check(nullptr) == 0;
+    ok = ok && syscall_return_check(&kernel) == 0;
+
+    mm::address_space::destroy(space);
+    return ok;
+}
+
 static bool address_space_copy_invalid(usize) {
     mm::address_space::AddressSpace space;
     if (!mm::address_space::create(space)) return false;
@@ -1566,6 +1722,70 @@ static bool process_spawn_fds(usize) {
     return ok;
 }
 
+static bool process_spawn_sysret_bad_rsp(usize) {
+    using nord::arch::scheduler::current_id;
+    using nord::arch::scheduler::wait;
+
+    if (current_id() == 0) return true;
+    process::install_builtins();
+
+    const char* argv[] = {"sysret-bad", nullptr};
+    const char* envp[] = {nullptr};
+    u32 pid = 0;
+    i32 status = -1;
+    u32 child = 0;
+    return process::spawn("sysret-bad", argv, envp, pid) && pid
+        && wait(static_cast<i32>(pid), status, child) && child == pid
+        && status == 128 + 13;
+}
+
+static bool process_spawn_regs(usize) {
+    using nord::arch::scheduler::current_id;
+    using nord::arch::scheduler::wait;
+
+    if (current_id() == 0) return true;
+    process::install_builtins();
+
+    const char* argv[] = {"regs", nullptr};
+    const char* envp[] = {nullptr};
+    u32 pid = 0;
+    i32 status = -1;
+    u32 child = 0;
+    return process::spawn("regs", argv, envp, pid) && pid
+        && wait(static_cast<i32>(pid), status, child) && child == pid
+        && status == 0;
+}
+
+static bool syscall_nmi_entry(usize) {
+    using nord::arch::cpu::current;
+    using nord::arch::scheduler::current_id;
+    using nord::arch::scheduler::wait;
+
+    if (current_id() == 0) return true;
+    process::install_builtins();
+    erase_file_by_name("fd-syscall");
+    erase_file_by_name("fd-leak");
+
+    nord::arch::reset_nmi_test();
+    current().nmi_probe = 1;
+
+    const char* argv[] = {"fds", nullptr};
+    const char* envp[] = {nullptr};
+    u32 pid = 0;
+    i32 status = -1;
+    u32 child = 0;
+    bool ok = process::spawn("fds", argv, envp, pid) && pid
+        && wait(static_cast<i32>(pid), status, child) && child == pid
+        && status == 0;
+    ok = ok && current().nmi_probe == 0;
+    ok = ok && nord::arch::nmi_count() >= 1;
+    ok = ok && nord::arch::nmi_ist_count() >= 1;
+
+    erase_file_by_name("fd-syscall");
+    erase_file_by_name("fd-leak");
+    return ok;
+}
+
 } // namespace
 
 namespace {
@@ -1606,6 +1826,11 @@ static bool register_once = []() -> bool {
     TestSuite::register_test("process_spawn_mem", 1, &process_spawn_mem);
     TestSuite::register_test("process_spawn_exec", 1, &process_spawn_exec);
     TestSuite::register_test("process_spawn_fds", 1, &process_spawn_fds);
+    TestSuite::register_test("process_spawn_sysret_bad_rsp", 1, &process_spawn_sysret_bad_rsp);
+    TestSuite::register_test("process_spawn_regs", 1, &process_spawn_regs);
+    TestSuite::register_test("syscall_nmi_entry", 1, &syscall_nmi_entry);
+    TestSuite::register_test("fd_stdin_semantics", 1, &fd_stdin_semantics);
+    TestSuite::register_test("syscall_return_context", 1, &syscall_return_context);
     TestSuite::register_test("fd_open_write_read_cycle", 1, &fd_open_write_read_cycle);
     TestSuite::register_test("fd_partial_read_eof", 1, &fd_partial_read_eof);
     TestSuite::register_test("fd_dup_shares_offset", 1, &fd_dup_shares_offset);

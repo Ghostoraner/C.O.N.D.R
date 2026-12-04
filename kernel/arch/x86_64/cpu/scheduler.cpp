@@ -1,5 +1,6 @@
 #include <arch/x86_64/cpu/scheduler.hpp>
 #include <arch/x86_64/cpu/fpu.hpp>
+#include <arch/x86_64/cpu/percpu.hpp>
 #include <fs/fd.hpp>
 #include <arch/x86_64/cpu/gdt.hpp>
 #include <arch/x86_64/dev/keyboard.hpp>
@@ -61,10 +62,6 @@ static bool g_initialized;
 static u32 g_preempt_depth;
 static paddr_t g_kernel_cr3;
 static u64 g_boot_rsp0;
-
-extern "C" {
-u64 g_syscall_stack_top = 0;
-}
 
 static constexpr u64 INITIAL_FRAME_WORDS = 22;
 
@@ -309,7 +306,7 @@ void init() {
     g_preempt_depth = 0;
     g_kernel_cr3 = arch::read_cr3() & 0x000FFFFFFFFFF000ULL;
     asm volatile("mov %%rsp, %0" : "=r"(g_boot_rsp0));
-    g_syscall_stack_top = g_boot_rsp0;
+    cpu::current().syscall_stack_top = g_boot_rsp0;
     mm::task_stack::init(g_config.stack_size);
     g_initialized = true;
 }
@@ -404,7 +401,7 @@ Registers* schedule(Registers* frame) {
         if ((arch::read_cr3() & 0x000FFFFFFFFFF000ULL) != g_kernel_cr3)
             arch::write_cr3(g_kernel_cr3);
         gdt::set_kernel_stack(g_boot_rsp0);
-        g_syscall_stack_top = g_boot_rsp0;
+        cpu::current().syscall_stack_top = g_boot_rsp0;
         fpu::restore(g_boot_fpu);
         return g_boot_frame ? g_boot_frame : frame;
     }
@@ -419,7 +416,7 @@ Registers* schedule(Registers* frame) {
         arch::write_cr3(next_cr3);
     const u64 kernel_stack_top = mm::task_stack::top(next->stack);
     gdt::set_kernel_stack(kernel_stack_top);
-    g_syscall_stack_top = kernel_stack_top;
+    cpu::current().syscall_stack_top = kernel_stack_top;
     fpu::restore(next->fpu_state);
     return next->frame;
 }

@@ -153,7 +153,12 @@ creating or deleting objects. The tokenizer supports single and double quotes.
 User programs may enter the kernel with `int 0x80` or the native `syscall`
 instruction. Both use one dispatcher; the native ABI takes the number in `RAX`,
 arguments in `RDI`/`RSI`/`RDX`/`R10`/`R8`/`R9`, and returns the result in `RAX`
-with errors as negated `errno` values.
+with errors as negated `errno` values. The native entry validates canonical
+user RIP/RSP inside the current address space before dispatch and before
+`SYSRETQ`; an invalid context retires the task instead of loading it. NMI uses
+a dedicated IST2 stack, and entry state lives in a per-CPU structure. Only CPU
+0 is supported today (`MAX_CPUS = 1`); SMP needs GS-based per-CPU state and
+per-CPU TSS/IST stacks.
 
 | No. | Name | Action |
 | --- | --- | --- |
@@ -188,7 +193,9 @@ or a PIT deadline expires; no syscall busy-waits for its wakeup.
 Each task has an independent descriptor table. Descriptors 0/1/2 are stdin,
 stdout and stderr; `dup` shares the same open-file description and offset;
 `spawn` inherits the parent's descriptors; and task exit closes every remaining
-descriptor. NVMFS files support `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`,
+descriptor. Reading stdin blocks only the calling task while it owns keyboard
+focus; without focus, or after losing focus while blocked, it returns
+`-EAGAIN`. NVMFS files support `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`,
 `O_EXCL`, `O_TRUNC` and `O_APPEND`.
 
 `spawn` loads an ELF64 file from a flat NVMFS name and returns the child pid.
@@ -364,7 +371,9 @@ ID назначаются последовательно во время заг�
 
 ## Системные вызовы для user mode
 
-User-программы входят в ядро через `int 0x80`. Номер вызова передаётся в `RAX`.
+User-программы входят в ядро через `int 0x80` или `syscall`. Номер вызова
+передаётся в `RAX`, аргументы — в `RDI`/`RSI`/`RDX`/`R10`/`R8`/`R9`, результат
+возвращается в `RAX`; ошибки кодируются отрицательным `errno`.
 
 | №  | Имя | Действие |
 | --- | --- | --- |
@@ -388,6 +397,12 @@ User-программы входят в ядро через `int 0x80`. Номе
 | 18 | `write` | Записати до `RDX` байтів із буфера користувача в дескриптор |
 | 19 | `dup` | Дублювати дескриптор зі спільною позицією читання/запису |
 
+Native-вход проверяет canonical RIP/RSP и диапазон user-адресов до `SYSRETQ`;
+невалидный контекст завершает задачу, а не загружает его. NMI использует
+отдельный IST2-стек, а состояние входа хранится в per-CPU структуре. Сейчас
+поддерживается только CPU 0 (`MAX_CPUS = 1`); для SMP нужны GS-based per-CPU
+состояние и отдельные TSS/IST-стеки.
+
 `exit` оставляет zombie-запись, пока родитель не вызовет `wait`; тот освобождает
 адресное пространство, страницы, стек ядра и запись задачи. Задачи без живого
 родителя освобождаются автоматически. `read_char` возвращает `1` при успехе,
@@ -399,8 +414,10 @@ User-программы входят в ядро через `int 0x80`. Номе
 Кожна задача має незалежну таблицю дескрипторів. Дескриптори 0/1/2 — це stdin,
 stdout і stderr; `dup` поділяє той самий open-file description та позицію;
 `spawn` успадковує дескриптори батька; завершення задачі закриває всі її
-дескриптори. Для файлів NVMFS підтримуються `O_RDONLY`, `O_WRONLY`, `O_RDWR`,
-`O_CREAT`, `O_EXCL`, `O_TRUNC` та `O_APPEND`.
+дескриптори. Читання stdin блокує лише задачу-читача, поки вона володіє
+фокусом клавіатури; без фокусу або після втрати фокусу під час очікування
+повертається `-EAGAIN`. Для файлів NVMFS підтримуються `O_RDONLY`, `O_WRONLY`,
+`O_RDWR`, `O_CREAT`, `O_EXCL`, `O_TRUNC` та `O_APPEND`.
 
 `spawn` завантажує ELF64 із плоского імені NVMFS і повертає pid ребёнка. Ядро
 строит начальный стек System V AMD64 (`argc`, `argv`, `envp` и auxv с

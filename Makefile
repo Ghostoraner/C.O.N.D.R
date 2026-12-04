@@ -61,7 +61,11 @@ EXEC_ELF := $(BUILD)/user/exec.elf
 EXEC_OBJ := $(BUILD)/user/exec.elf.o
 FDS_ELF := $(BUILD)/user/fds.elf
 FDS_OBJ := $(BUILD)/user/fds.elf.o
-BASE_OBJ := $(CXX_SRC:%.cpp=$(BUILD)/%.o) $(ASM_SRC:%.asm=$(BUILD)/%.o) $(BUILD)/$(FONT_SRC).o $(USER_OBJ) $(KBD_OBJ) $(ARGS_OBJ) $(MEM_OBJ) $(EXEC_OBJ) $(FDS_OBJ)
+SYSRET_BAD_ELF := $(BUILD)/user/sysret_bad.elf
+SYSRET_BAD_OBJ := $(BUILD)/user/sysret_bad.elf.o
+REGS_ELF := $(BUILD)/user/regs.elf
+REGS_OBJ := $(BUILD)/user/regs.elf.o
+BASE_OBJ := $(CXX_SRC:%.cpp=$(BUILD)/%.o) $(ASM_SRC:%.asm=$(BUILD)/%.o) $(BUILD)/$(FONT_SRC).o $(USER_OBJ) $(KBD_OBJ) $(ARGS_OBJ) $(MEM_OBJ) $(EXEC_OBJ) $(FDS_OBJ) $(SYSRET_BAD_OBJ) $(REGS_OBJ)
 SYMBOL_SRC := $(BUILD)/generated/kernel_symbols.cpp
 SYMBOL_OBJ := $(BUILD)/generated/kernel_symbols.o
 DEPS    := $(CXX_SRC:%.cpp=$(BUILD)/%.d)
@@ -151,6 +155,22 @@ $(FDS_ELF): $(BUILD)/user/fds.o user/linker.ld
 	$(LD) $(USER_LDFLAGS) -o $@ $<
 
 $(FDS_OBJ): $(FDS_ELF)
+	@mkdir -p $(dir $@)
+	$(LD) -r -b binary -z noexecstack -o $@ $<
+
+$(SYSRET_BAD_ELF): $(BUILD)/user/sysret_bad.o user/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) -o $@ $<
+
+$(SYSRET_BAD_OBJ): $(SYSRET_BAD_ELF)
+	@mkdir -p $(dir $@)
+	$(LD) -r -b binary -z noexecstack -o $@ $<
+
+$(REGS_ELF): $(BUILD)/user/regs.o user/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) -o $@ $<
+
+$(REGS_OBJ): $(REGS_ELF)
 	@mkdir -p $(dir $@)
 	$(LD) -r -b binary -z noexecstack -o $@ $<
 

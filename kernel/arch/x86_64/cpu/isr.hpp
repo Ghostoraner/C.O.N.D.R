@@ -10,4 +10,11 @@ namespace nord::arch {
 bool try_handle_user_page_fault(mm::address_space::AddressSpace* space, u64 cs,
                                 vaddr_t address, u64 error_code);
 
+// NMI delivery is deliberately tiny: it only records that the NMI gate used
+// the dedicated IST stack. It never touches the interrupted syscall state.
+void handle_nmi(Registers* registers);
+u64 nmi_count();
+u64 nmi_ist_count();
+void reset_nmi_test();
+
 }

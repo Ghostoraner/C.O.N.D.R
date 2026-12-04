@@ -63,7 +63,9 @@ static Pointer g_pointer;
 static TaskStateSegment g_tss;
 
 static constexpr usize DOUBLE_FAULT_STACK_SIZE = 16 * 1024;
+static constexpr usize NMI_STACK_SIZE = 16 * 1024;
 alignas(16) static u8 g_double_fault_stack[DOUBLE_FAULT_STACK_SIZE];
+alignas(16) static u8 g_nmi_stack[NMI_STACK_SIZE];
 
 }
 
@@ -75,6 +77,7 @@ void init() {
     memset(&g_tss, 0, sizeof(g_tss));
     g_tss.iomap_base = sizeof(g_tss);
     g_tss.ist1 = reinterpret_cast<u64>(g_double_fault_stack) + DOUBLE_FAULT_STACK_SIZE;
+    g_tss.ist2 = reinterpret_cast<u64>(g_nmi_stack) + NMI_STACK_SIZE;
     TssDescriptor descriptor{};
     const u64 base = reinterpret_cast<u64>(&g_tss);
     const u32 limit = sizeof(g_tss) - 1;
@@ -98,6 +101,12 @@ void init() {
 
 void set_kernel_stack(u64 stack_top) {
     g_tss.rsp0 = stack_top;
+}
+
+bool on_nmi_stack(const void* frame) {
+    const u64 address = reinterpret_cast<u64>(frame);
+    const u64 base = reinterpret_cast<u64>(g_nmi_stack);
+    return address >= base && address < base + NMI_STACK_SIZE;
 }
 
 }
