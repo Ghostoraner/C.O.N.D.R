@@ -150,7 +150,10 @@ creating or deleting objects. The tokenizer supports single and double quotes.
 
 ## User-mode syscalls
 
-User programs enter the kernel with `int 0x80`. The number goes in `RAX`.
+User programs may enter the kernel with `int 0x80` or the native `syscall`
+instruction. Both use one dispatcher; the native ABI takes the number in `RAX`,
+arguments in `RDI`/`RSI`/`RDX`/`R10`/`R8`/`R9`, and returns the result in `RAX`
+with errors as negated `errno` values.
 
 | No. | Name | Action |
 | --- | --- | --- |
@@ -168,6 +171,11 @@ User programs enter the kernel with `int 0x80`. The number goes in `RAX`.
 | 12 | `spawn` | Load an ELF file from NVMFS (`RDI` path, `RSI` argv, `RDX` envp) and return the child pid |
 | 13 | `brk` | Set the program break (`RDI`; `0` queries it) |
 | 14 | `mmap` | Create anonymous demand-zero pages (`RDI` hint, `RSI` length, `RDX` prot, `R10` flags) |
+| 15 | `open` | Open a NVMFS file (`RDI` path, `RSI` flags, `RDX` mode) |
+| 16 | `close` | Close a per-process descriptor (`RDI`) |
+| 17 | `read` | Read up to `RDX` bytes from a descriptor into a user buffer |
+| 18 | `write` | Write up to `RDX` bytes from a user buffer to a descriptor |
+| 19 | `dup` | Duplicate a descriptor, sharing the open-file offset |
 
 `exit` leaves a zombie record until the parent calls `wait`, which reclaims the
 child's address space, pages, kernel stack and task record. Tasks with no living
@@ -176,6 +184,12 @@ an invalid buffer and `-11` when the caller does not hold focus. While a user
 task holds focus, console input is suspended. Focus is released automatically
 when the task exits. `ipc_receive` and `sleep_ms` block until a message arrives
 or a PIT deadline expires; no syscall busy-waits for its wakeup.
+
+Each task has an independent descriptor table. Descriptors 0/1/2 are stdin,
+stdout and stderr; `dup` shares the same open-file description and offset;
+`spawn` inherits the parent's descriptors; and task exit closes every remaining
+descriptor. NVMFS files support `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`,
+`O_EXCL`, `O_TRUNC` and `O_APPEND`.
 
 `spawn` loads an ELF64 file from a flat NVMFS name and returns the child pid.
 The kernel builds the System V AMD64 initial stack (`argc`, `argv`, `envp`, and
@@ -367,7 +381,12 @@ User-программы входят в ядро через `int 0x80`. Номе
 | 11 | `sleep_ms` | Спать `RDI` миллисекунд, просыпаясь по тику PIT |
 | 12 | `spawn` | Загрузить ELF из NVMFS (`RDI` путь, `RSI` argv, `RDX` envp) и вернуть pid ребёнка |
 | 13 | `brk` | Установить границу программы (`RDI`; `0` — запрос текущей) |
-| 14 | `mmap` | Создать анонимные страницы по требованию (`RDI` подсказка, `RSI` длина, `RDX` prot, `R10` flags) |
+| 14 | `mmap` | Створити анонімні сторінки на вимогу (`RDI` підказка, `RSI` довжина, `RDX` prot, `R10` flags) |
+| 15 | `open` | Відкрити файл NVMFS (`RDI` шлях, `RSI` прапорці, `RDX` режим) |
+| 16 | `close` | Закрити дескриптор процесу (`RDI`) |
+| 17 | `read` | Прочитати до `RDX` байтів із дескриптора в буфер користувача |
+| 18 | `write` | Записати до `RDX` байтів із буфера користувача в дескриптор |
+| 19 | `dup` | Дублювати дескриптор зі спільною позицією читання/запису |
 
 `exit` оставляет zombie-запись, пока родитель не вызовет `wait`; тот освобождает
 адресное пространство, страницы, стек ядра и запись задачи. Задачи без живого
@@ -377,7 +396,13 @@ User-программы входят в ядро через `int 0x80`. Номе
 автоматически при завершении задачи. `ipc_receive` и `sleep_ms` блокируют
 задачу до прихода сообщения или тика PIT соответственно.
 
-`spawn` загружает ELF64 из плоского имени NVMFS и возвращает pid ребёнка. Ядро
+Кожна задача має незалежну таблицю дескрипторів. Дескриптори 0/1/2 — це stdin,
+stdout і stderr; `dup` поділяє той самий open-file description та позицію;
+`spawn` успадковує дескриптори батька; завершення задачі закриває всі її
+дескриптори. Для файлів NVMFS підтримуються `O_RDONLY`, `O_WRONLY`, `O_RDWR`,
+`O_CREAT`, `O_EXCL`, `O_TRUNC` та `O_APPEND`.
+
+`spawn` завантажує ELF64 із плоского імені NVMFS і повертає pid ребёнка. Ядро
 строит начальный стек System V AMD64 (`argc`, `argv`, `envp` и auxv с
 терминатором `AT_NULL`) перед переходом в Ring 3.
 

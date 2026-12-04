@@ -7,6 +7,7 @@
 #include <arch/x86_64/cpu/nx.hpp>
 #include <arch/x86_64/cpu/pic.hpp>
 #include <arch/x86_64/cpu/scheduler.hpp>
+#include <arch/x86_64/cpu/syscall.hpp>
 #include <arch/x86_64/dev/serial.hpp>
 #include <arch/x86_64/dev/keyboard.hpp>
 #include <arch/x86_64/dev/timer.hpp>
@@ -104,6 +105,7 @@ extern "C" [[noreturn]] void kernel_main() {
     arch::gdt::init();
     arch::idt::init();
     arch::fpu::init();
+    kprintf("[cpu] SYSCALL/SYSRET %s\n", arch::syscall::init() ? "enabled" : "unsupported");
     kprintf("[cpu] NX %s\n", arch::init_nx() ? "enabled" : "unsupported");
     arch::pic::init();
     arch::idt::set_handler(3, on_breakpoint);

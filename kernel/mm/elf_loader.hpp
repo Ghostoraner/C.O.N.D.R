@@ -21,5 +21,6 @@ bool load_kbd_demo(address_space::AddressSpace& space, u64& entry, u64& stack_po
 const u8* args_image(usize& size);
 const u8* mem_image(usize& size);
 const u8* exec_image(usize& size);
+const u8* fds_image(usize& size);
 
 }

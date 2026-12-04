@@ -59,7 +59,9 @@ MEM_ELF := $(BUILD)/user/mem.elf
 MEM_OBJ := $(BUILD)/user/mem.elf.o
 EXEC_ELF := $(BUILD)/user/exec.elf
 EXEC_OBJ := $(BUILD)/user/exec.elf.o
-BASE_OBJ := $(CXX_SRC:%.cpp=$(BUILD)/%.o) $(ASM_SRC:%.asm=$(BUILD)/%.o) $(BUILD)/$(FONT_SRC).o $(USER_OBJ) $(KBD_OBJ) $(ARGS_OBJ) $(MEM_OBJ) $(EXEC_OBJ)
+FDS_ELF := $(BUILD)/user/fds.elf
+FDS_OBJ := $(BUILD)/user/fds.elf.o
+BASE_OBJ := $(CXX_SRC:%.cpp=$(BUILD)/%.o) $(ASM_SRC:%.asm=$(BUILD)/%.o) $(BUILD)/$(FONT_SRC).o $(USER_OBJ) $(KBD_OBJ) $(ARGS_OBJ) $(MEM_OBJ) $(EXEC_OBJ) $(FDS_OBJ)
 SYMBOL_SRC := $(BUILD)/generated/kernel_symbols.cpp
 SYMBOL_OBJ := $(BUILD)/generated/kernel_symbols.o
 DEPS    := $(CXX_SRC:%.cpp=$(BUILD)/%.d)
@@ -141,6 +143,14 @@ $(EXEC_ELF): $(BUILD)/user/exec.o user/linker.ld
 	$(LD) $(USER_LDFLAGS) -o $@ $<
 
 $(EXEC_OBJ): $(EXEC_ELF)
+	@mkdir -p $(dir $@)
+	$(LD) -r -b binary -z noexecstack -o $@ $<
+
+$(FDS_ELF): $(BUILD)/user/fds.o user/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) -o $@ $<
+
+$(FDS_OBJ): $(FDS_ELF)
 	@mkdir -p $(dir $@)
 	$(LD) -r -b binary -z noexecstack -o $@ $<
 

@@ -1,5 +1,9 @@
 #include <arch/x86_64/cpu/syscall.hpp>
+#include <arch/x86_64/cpu/gdt.hpp>
 #include <arch/x86_64/cpu/scheduler.hpp>
+#include <arch/x86_64/io.hpp>
+#include <fs/fd.hpp>
+#include <nord/errno.hpp>
 #include <arch/x86_64/dev/keyboard.hpp>
 #include <fs/nvmfs.hpp>
 #include <ipc/ipc.hpp>
@@ -7,6 +11,8 @@
 #include <mm/address_space.hpp>
 #include <mm/heap.hpp>
 #include <process/process.hpp>
+
+extern "C" void syscall_entry();
 
 namespace nord::arch::syscall {
 
@@ -24,7 +30,14 @@ static constexpr u64 SYS_SLEEP_MS = 11;
 static constexpr u64 SYS_SPAWN = 12;
 static constexpr u64 SYS_BRK = 13;
 static constexpr u64 SYS_MMAP = 14;
+static constexpr u64 SYS_OPEN = 15;
+static constexpr u64 SYS_CLOSE = 16;
+static constexpr u64 SYS_READ = 17;
+static constexpr u64 SYS_FD_WRITE = 18;
+static constexpr u64 SYS_DUP = 19;
 static constexpr usize MAX_WRITE_SIZE = 256;
+static constexpr usize MAX_FD_IO = 4096;
+static constexpr usize MAX_FD_PATH = 64;
 static constexpr usize MAX_READ_CHAR_SIZE = 256;
 static constexpr usize MAX_SERVICE_NAME = 24;
 static constexpr usize MAX_SPAWN_PATH = 64;
@@ -52,6 +65,43 @@ static bool copy_user_string(mm::address_space::AddressSpace& space, vaddr_t sou
         }
     }
     return false;
+}
+
+namespace err = nord::errno;
+
+static i64 fd_write_user(Registers* registers, mm::address_space::AddressSpace* space) {
+    if (!space) return err::make(err::EFAULT);
+    auto* table = scheduler::current_fd_table();
+    if (!table) return err::make(err::EBADF);
+    if (registers->rdi > 0x7FFFFFFFULL) return err::make(err::EBADF);
+    const i32 descriptor = static_cast<i32>(registers->rdi);
+    usize count = registers->rdx;
+    if (count > MAX_FD_IO) count = MAX_FD_IO;
+    char buffer[MAX_FD_IO];
+    if (count && !mm::address_space::copy_from_user(*space, buffer, registers->rsi, count))
+        return err::make(err::EFAULT);
+    return fs::fd::write(table, descriptor, buffer, count);
+}
+
+static i64 fd_read_user(Registers* registers, mm::address_space::AddressSpace* space) {
+    if (!space) return err::make(err::EFAULT);
+    auto* table = scheduler::current_fd_table();
+    if (!table) return err::make(err::EBADF);
+    if (registers->rdi > 0x7FFFFFFFULL) return err::make(err::EBADF);
+    const i32 descriptor = static_cast<i32>(registers->rdi);
+    usize count = registers->rdx;
+    if (count > MAX_FD_IO) count = MAX_FD_IO;
+    // Validate the whole destination before a blocking stdin read so a bad
+    // pointer fails immediately instead of parking the task.
+    if (count && !mm::address_space::contains(*space, registers->rsi, count))
+        return err::make(err::EFAULT);
+    char buffer[MAX_FD_IO];
+    const i64 result = fs::fd::read(table, descriptor, buffer, count);
+    if (result < 0) return result;
+    if (result && !mm::address_space::copy_to_user(*space, registers->rsi,
+                                                   buffer, static_cast<usize>(result)))
+        return err::make(err::EFAULT);
+    return result;
 }
 
 static bool copy_user_vector(mm::address_space::AddressSpace& space,
@@ -94,6 +144,15 @@ static bool read_service_name(mm::address_space::AddressSpace* space,
 void dispatch(Registers* registers) {
     if (registers->rax == SYS_WRITE) {
         auto* space = scheduler::current_address_space();
+        // The historical ABI is write(buffer, count) with the buffer in RDI.
+        // A descriptor-style write(fd, buffer, count) puts a small descriptor
+        // in RDI and a user pointer in RSI; the two forms cannot overlap.
+        if (space && registers->rdi < fs::fd::MAX_FDS
+            && registers->rsi >= space->user_base
+            && registers->rsi < space->user_limit) {
+            registers->rax = static_cast<u64>(fd_write_user(registers, space));
+            return;
+        }
         const usize size = registers->rsi;
         char buffer[MAX_WRITE_SIZE];
         if (!space || size > sizeof(buffer)
@@ -103,6 +162,64 @@ void dispatch(Registers* registers) {
         }
         for (usize i = 0; i < size; ++i) kprintf("%c", buffer[i]);
         registers->rax = size;
+        return;
+    }
+    if (registers->rax == SYS_OPEN) {
+        auto* space = scheduler::current_address_space();
+        auto* table = scheduler::current_fd_table();
+        if (!space || !table) {
+            registers->rax = static_cast<u64>(err::make(err::EBADF));
+            return;
+        }
+        if (registers->rsi > 0xFFFFFFFFULL || registers->rdx > 0xFFFFFFFFULL) {
+            registers->rax = static_cast<u64>(err::make(err::EINVAL));
+            return;
+        }
+        char path[MAX_FD_PATH];
+        usize length = 0;
+        if (!copy_user_string(*space, registers->rdi, path, sizeof(path), length)) {
+            registers->rax = static_cast<u64>(err::make(err::EFAULT));
+            return;
+        }
+        if (!length) {
+            registers->rax = static_cast<u64>(err::make(err::ENOENT));
+            return;
+        }
+        const fs::fd::Fd descriptor = fs::fd::open(
+            table, path, static_cast<u32>(registers->rsi),
+            static_cast<u32>(registers->rdx));
+        registers->rax = static_cast<u64>(static_cast<i64>(descriptor));
+        return;
+    }
+    if (registers->rax == SYS_CLOSE) {
+        auto* table = scheduler::current_fd_table();
+        if (!table || registers->rdi > 0x7FFFFFFFULL) {
+            registers->rax = static_cast<u64>(err::make(err::EBADF));
+            return;
+        }
+        registers->rax = static_cast<u64>(fs::fd::close(
+            table, static_cast<fs::fd::Fd>(registers->rdi)));
+        return;
+    }
+    if (registers->rax == SYS_READ) {
+        auto* space = scheduler::current_address_space();
+        registers->rax = static_cast<u64>(fd_read_user(registers, space));
+        return;
+    }
+    if (registers->rax == SYS_FD_WRITE) {
+        auto* space = scheduler::current_address_space();
+        registers->rax = static_cast<u64>(fd_write_user(registers, space));
+        return;
+    }
+    if (registers->rax == SYS_DUP) {
+        auto* table = scheduler::current_fd_table();
+        if (!table || registers->rdi > 0x7FFFFFFFULL) {
+            registers->rax = static_cast<u64>(err::make(err::EBADF));
+            return;
+        }
+        const fs::fd::Fd descriptor = fs::fd::dup(
+            table, static_cast<fs::fd::Fd>(registers->rdi));
+        registers->rax = static_cast<u64>(static_cast<i64>(descriptor));
         return;
     }
     if (registers->rax == SYS_EXIT) {
@@ -299,6 +416,67 @@ void dispatch(Registers* registers) {
         return;
     }
     registers->rax = static_cast<u64>(-38);
+}
+
+static constexpr u32 MSR_EFER = 0xC0000080;
+static constexpr u32 MSR_STAR = 0xC0000081;
+static constexpr u32 MSR_LSTAR = 0xC0000082;
+static constexpr u32 MSR_FMASK = 0xC0000084;
+static constexpr u64 EFER_SCE = 1ULL << 0;
+static constexpr u64 FMASK_VALUE = 0x0000000000044700ULL;
+
+static bool g_syscall_enabled;
+
+bool init() {
+    u32 eax = 0;
+    u32 ebx = 0;
+    u32 ecx = 0;
+    u32 edx = 0;
+    cpuid(0x80000000, 0, eax, ebx, ecx, edx);
+    if (eax < 0x80000001) return false;
+    cpuid(0x80000001, 0, eax, ebx, ecx, edx);
+    if (!(edx & (1U << 11))) return false;
+
+    u64 efer = rdmsr(MSR_EFER);
+    efer |= EFER_SCE;
+    wrmsr(MSR_EFER, efer);
+    if (!(rdmsr(MSR_EFER) & EFER_SCE)) return false;
+
+    const u64 star = (static_cast<u64>(gdt::USER_DATA - 8) << 48)
+                   | (static_cast<u64>(gdt::KERNEL_CODE) << 32);
+    wrmsr(MSR_STAR, star);
+    if (rdmsr(MSR_STAR) != star) return false;
+
+    const u64 entry = reinterpret_cast<u64>(&syscall_entry);
+    wrmsr(MSR_LSTAR, entry);
+    if (rdmsr(MSR_LSTAR) != entry) return false;
+
+    wrmsr(MSR_FMASK, FMASK_VALUE);
+    if (rdmsr(MSR_FMASK) != FMASK_VALUE) return false;
+
+    g_syscall_enabled = true;
+    return true;
+}
+
+bool enabled() { return g_syscall_enabled; }
+
+extern "C" Registers* syscall_entry_dispatch(Registers* registers) {
+    dispatch(registers);
+    return scheduler::schedule(registers);
+}
+
+extern "C" u64 syscall_return_check(Registers* frame) {
+    if (!frame) return 0;
+    auto* space = scheduler::current_address_space();
+    if (!space) return 0;
+    if (frame->cs != gdt::USER_CODE || frame->ss != gdt::USER_DATA) return 0;
+    if (frame->rip < space->user_base || frame->rip >= space->user_limit) return 0;
+    if (frame->rsp <= space->user_base || frame->rsp > space->user_limit) return 0;
+    // Never return to Ring 3 with IOPL, NT, VM, RF or AC set. The reserved
+    // bit 1 must stay set for architectural RFLAGS compatibility.
+    constexpr u64 USER_FLAG_MASK = 0x0000000000000FD7ULL;
+    frame->rflags = (frame->rflags & USER_FLAG_MASK) | 0x2;
+    return 1;
 }
 
 }

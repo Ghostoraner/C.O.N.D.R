@@ -1,5 +1,6 @@
 #pragma once
 #include <arch/x86_64/cpu/idt.hpp>
+#include <fs/fd.hpp>
 #include <mm/address_space.hpp>
 #include <nord/types.hpp>
 
@@ -54,5 +55,6 @@ usize slab_capacity();
 u32 current_id();
 bool at(usize position, TaskInfo& info);
 mm::address_space::AddressSpace* current_address_space();
+fs::fd::Table* current_fd_table();
 
 }

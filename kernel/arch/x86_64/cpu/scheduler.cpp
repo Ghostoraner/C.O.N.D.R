@@ -1,5 +1,6 @@
 #include <arch/x86_64/cpu/scheduler.hpp>
 #include <arch/x86_64/cpu/fpu.hpp>
+#include <fs/fd.hpp>
 #include <arch/x86_64/cpu/gdt.hpp>
 #include <arch/x86_64/dev/keyboard.hpp>
 #include <arch/x86_64/dev/timer.hpp>
@@ -28,6 +29,7 @@ struct Task {
     void* stack;
     bool user_mode;
     mm::address_space::AddressSpace space;
+    fs::fd::Table* fds;
     u64 switches;
     u64 wake_tick;
     Task* free_next;
@@ -59,6 +61,10 @@ static bool g_initialized;
 static u32 g_preempt_depth;
 static paddr_t g_kernel_cr3;
 static u64 g_boot_rsp0;
+
+extern "C" {
+u64 g_syscall_stack_top = 0;
+}
 
 static constexpr u64 INITIAL_FRAME_WORDS = 22;
 
@@ -231,6 +237,8 @@ static void release_resources(Task* task) {
     if (task->resources_released) return;
     task->resources_released = true;
     ipc::close_task(task->id);
+    fs::fd::destroy(task->fds);
+    task->fds = nullptr;
     // A task that exited while blocked in a keyboard read must not leave a
     // stale waiter registration behind.
     keyboard::clear_waiter(task->id);
@@ -301,6 +309,7 @@ void init() {
     g_preempt_depth = 0;
     g_kernel_cr3 = arch::read_cr3() & 0x000FFFFFFFFFF000ULL;
     asm volatile("mov %%rsp, %0" : "=r"(g_boot_rsp0));
+    g_syscall_stack_top = g_boot_rsp0;
     mm::task_stack::init(g_config.stack_size);
     g_initialized = true;
 }
@@ -327,11 +336,22 @@ bool create_user(const char* name, mm::address_space::AddressSpace& space,
     if (!space.root || !mm::address_space::contains(space, entry, 1)
         || !mm::address_space::contains(space, user_stack - 1, 1)) return false;
     preempt_disable();
-    Task* task = allocate_task(name, id);
-    if (!task) {
+    fs::fd::Table* table = nullptr;
+    if (g_current && g_current->user_mode && g_current->fds)
+        table = fs::fd::copy(g_current->fds);
+    else
+        table = fs::fd::create(true);
+    if (!table) {
         preempt_enable();
         return false;
     }
+    Task* task = allocate_task(name, id);
+    if (!task) {
+        fs::fd::destroy(table);
+        preempt_enable();
+        return false;
+    }
+    task->fds = table;
     task->user_mode = true;
     task->space = space;
     space.root = 0;
@@ -384,6 +404,7 @@ Registers* schedule(Registers* frame) {
         if ((arch::read_cr3() & 0x000FFFFFFFFFF000ULL) != g_kernel_cr3)
             arch::write_cr3(g_kernel_cr3);
         gdt::set_kernel_stack(g_boot_rsp0);
+        g_syscall_stack_top = g_boot_rsp0;
         fpu::restore(g_boot_fpu);
         return g_boot_frame ? g_boot_frame : frame;
     }
@@ -398,6 +419,7 @@ Registers* schedule(Registers* frame) {
         arch::write_cr3(next_cr3);
     const u64 kernel_stack_top = mm::task_stack::top(next->stack);
     gdt::set_kernel_stack(kernel_stack_top);
+    g_syscall_stack_top = kernel_stack_top;
     fpu::restore(next->fpu_state);
     return next->frame;
 }
@@ -548,6 +570,10 @@ bool at(usize position, TaskInfo& info) {
 
 mm::address_space::AddressSpace* current_address_space() {
     return g_current && g_current->user_mode ? &g_current->space : nullptr;
+}
+
+fs::fd::Table* current_fd_table() {
+    return g_current ? g_current->fds : nullptr;
 }
 
 }

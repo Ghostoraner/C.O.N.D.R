@@ -380,6 +380,73 @@ bool write(NodeId id, const void* bytes, usize size, bool append, Error& error) 
     return true;
 }
 
+bool read(NodeId id, usize offset, void* bytes, usize size, usize& read_size,
+          Error& error) {
+    Lock guard;
+    read_size = 0;
+    Node* node = find_node(id);
+    if (!node) { error = Error::not_found; return false; }
+    if (node->type != NodeType::file) { error = Error::invalid_argument; return false; }
+    if (size && !bytes) { error = Error::invalid_argument; return false; }
+    if (offset >= node->stream.size) {
+        error = Error::none;
+        return true;
+    }
+    usize available = node->stream.size - offset;
+    if (size > available) size = available;
+    if (size) memcpy(bytes, node->stream.bytes + offset, size);
+    read_size = size;
+    error = Error::none;
+    return true;
+}
+
+bool write_at(NodeId id, usize offset, const void* bytes, usize size,
+              bool append, usize& written, usize& new_offset, Error& error) {
+    Lock guard;
+    written = 0;
+    Node* node = find_node(id);
+    if (!node) { error = Error::not_found; return false; }
+    if (node->type != NodeType::file) { error = Error::invalid_argument; return false; }
+    if (size && !bytes) { error = Error::invalid_argument; return false; }
+
+    const usize old_size = node->stream.size;
+    const usize base = append ? old_size : offset;
+    if (base > MAX_STREAM_SIZE || size > MAX_STREAM_SIZE - base) {
+        error = Error::stream_too_large;
+        return false;
+    }
+    const usize end = base + size;
+    const usize new_size = end > old_size ? end : old_size;
+    if (g_stream_bytes - old_size + new_size > MAX_STREAM_BYTES) {
+        error = Error::stream_too_large;
+        return false;
+    }
+
+    if (new_size > node->stream.capacity) {
+        usize capacity = node->stream.capacity ? node->stream.capacity : 64;
+        while (capacity < new_size) {
+            if (capacity > MAX_STREAM_SIZE / 2) { capacity = MAX_STREAM_SIZE; break; }
+            capacity *= 2;
+        }
+        if (capacity > MAX_STREAM_SIZE) capacity = MAX_STREAM_SIZE;
+        u8* data = static_cast<u8*>(mm::heap::krealloc(node->stream.bytes, capacity));
+        if (!data) { error = Error::no_memory; return false; }
+        node->stream.bytes = data;
+        node->stream.capacity = capacity;
+    }
+
+    if (base > old_size)
+        memset(node->stream.bytes + old_size, 0, base - old_size);
+    if (size) memcpy(node->stream.bytes + base, bytes, size);
+    g_stream_bytes = g_stream_bytes - old_size + new_size;
+    node->stream.size = new_size;
+    written = size;
+    new_offset = base + size;
+    error = Error::none;
+    notify_change();
+    return true;
+}
+
 bool erase(NodeId id, Error& error) {
     Lock guard;
     usize index = g_node_capacity;

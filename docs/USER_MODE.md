@@ -21,7 +21,13 @@ panicking the kernel.
 
 ## Syscall ABI
 
-User programs invoke `int 0x80` with the syscall number in `RAX`:
+User programs may enter the kernel through either `int 0x80` or the native
+`syscall` instruction. Both paths share one dispatcher. The native ABI uses
+`RAX` for the syscall number, `RDI`, `RSI`, `RDX`, `R10`, `R8`, `R9` for
+arguments, and `RAX` for the result; `RCX` and `R11` are clobbered by the CPU.
+Errors are returned as a negated `errno` value (for example `-EBADF` = `-9`).
+The legacy `int 0x80` ABI is unchanged, including syscall 1 writing a buffer
+directly to the console.
 
 | Number | Operation | Arguments | Result |
 |---|---|---|---|
@@ -39,6 +45,51 @@ User programs invoke `int 0x80` with the syscall number in `RAX`:
 | `12` | `spawn` | `RDI` path, `RSI` argv, `RDX` envp (NULL-terminated user arrays) | child pid, or `-1` |
 | `13` | `brk` | `RDI` new program break (`0` queries it) | new break, or `-1` |
 | `14` | `mmap` | `RDI` address hint, `RSI` length, `RDX` `PROT_*`, `R10` flags | mapping address, or `-1` |
+| `15` | `open` | `RDI` path, `RSI` flags, `RDX` mode | descriptor, or negative `errno` |
+| `16` | `close` | `RDI` descriptor | `0`, or negative `errno` |
+| `17` | `read` | `RDI` descriptor, `RSI` buffer, `RDX` count | bytes read, `0` at EOF, or negative `errno` |
+| `18` | `write` | `RDI` descriptor, `RSI` buffer, `RDX` count | bytes written, or negative `errno` |
+| `19` | `dup` | `RDI` descriptor | new descriptor sharing the open-file description, or negative `errno` |
+
+Syscall 1 also accepts the descriptor form `write(fd, buffer, count)` when
+`RDI` is a small descriptor and `RSI` is a user pointer; the historical
+`write(buffer, count)` form remains available for existing programs.
+
+## File descriptors
+
+Every task owns an independent descriptor table. Each entry points at an
+open-file description containing the access mode, open flags, current offset
+and (for files) the NVMFS node. `dup` copies the pointer and increments the
+reference count, so the original and duplicate share one offset. A descriptor
+is only released when the last reference is closed.
+
+The initial user process receives descriptors `0` (stdin), `1` (stdout) and
+`2` (stderr). They are independent open-file descriptions backed by console
+operations, not by direct framebuffer or keyboard calls. `spawn` inherits the
+parent's table: every live descriptor is copied into the child and its
+open-file description reference count is incremented. A kernel-initiated spawn
+starts with a fresh standard table. When a task exits, the scheduler closes all
+of its descriptors and releases any open-file descriptions whose last
+reference is gone.
+
+`open` accepts `O_RDONLY` (0), `O_WRONLY` (1), `O_RDWR` (2), `O_CREAT` (0x40),
+`O_EXCL` (0x80), `O_TRUNC` (0x200) and `O_APPEND` (0x400). NVMFS files are the
+only file objects currently supported; directories and other node types are
+rejected. Rights are checked against the NVMFS read/write bits. Reads and
+writes use `copy_from_user`/`copy_to_user`, support partial results, return `0`
+at EOF, and reject descriptors opened with the wrong access mode.
+
+## SYSCALL/SYSRET
+
+At boot the kernel verifies CPUID support for `SYSCALL`/`SYSRET`, sets
+`EFER.SCE`, programs `MSR_STAR`, `MSR_LSTAR` and `MSR_FMASK`, and verifies each
+MSR. `MSR_FMASK` clears `IF`, `TF`, `DF`, `NT` and `AC` on entry. The entry
+stub switches from the user stack to the current task's kernel stack, builds
+the same register frame used by the interrupt path, and calls the shared
+dispatcher. On return it uses `SYSRETQ` only when the saved context has the
+user CS/SS, a canonical user RIP/RSP inside the current address space, and
+sanitized RFLAGS; otherwise it falls back to `IRETQ`. The old `int 0x80` gate
+remains enabled for compatibility.
 
 ## Spawning programs
 

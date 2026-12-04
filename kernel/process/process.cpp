@@ -100,6 +100,8 @@ void install_builtins() {
     install_builtin("mem", image, size);
     image = mm::elf_loader::exec_image(size);
     install_builtin("exec", image, size);
+    image = mm::elf_loader::fds_image(size);
+    install_builtin("fds", image, size);
 }
 
 }

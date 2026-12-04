@@ -4,7 +4,9 @@
 #include <arch/x86_64/cpu/isr.hpp>
 #include <arch/x86_64/cpu/nx.hpp>
 #include <arch/x86_64/cpu/scheduler.hpp>
+#include <fs/fd.hpp>
 #include <fs/nvmfs.hpp>
+#include <nord/errno.hpp>
 #include <ipc/ipc.hpp>
 #include <lib/print.hpp>
 #include <lib/string.hpp>
@@ -1300,6 +1302,274 @@ static bool address_space_kernel_fault_guard(usize) {
 
 namespace {
 
+namespace fdtest = nord::fs::fd;
+namespace fderr = nord::errno;
+
+void erase_file_by_name(const char* name) {
+    nvmfs::NodeInfo info{};
+    nvmfs::Error error;
+    if (nvmfs::find_name(name, nvmfs::NodeType::file, info))
+        nvmfs::erase(info.id, error);
+}
+
+bool fd_open_write_read_cycle(usize) {
+    erase_file_by_name("fd-cycle");
+    auto* table = fdtest::create(false);
+    if (!table) return false;
+    bool ok = true;
+    const char data[] = "hello fd";
+    constexpr usize length = sizeof(data) - 1;
+    fdtest::Fd descriptor = fdtest::open(
+        table, "fd-cycle", fdtest::O_CREAT | fdtest::O_RDWR | fdtest::O_TRUNC, 0600);
+    if (descriptor < 0) ok = false;
+    if (ok && fdtest::write(table, descriptor, data, length)
+            != static_cast<i64>(length)) ok = false;
+    if (ok && fdtest::close(table, descriptor) != 0) ok = false;
+
+    if (ok) {
+        descriptor = fdtest::open(table, "fd-cycle", fdtest::O_RDONLY, 0);
+        if (descriptor < 0) ok = false;
+    }
+    char buffer[16]{};
+    if (ok) {
+        const i64 read_size = fdtest::read(table, descriptor, buffer, sizeof(buffer));
+        if (read_size != static_cast<i64>(length)
+            || memcmp(buffer, data, length) != 0) ok = false;
+    }
+    if (ok && fdtest::read(table, descriptor, buffer, sizeof(buffer)) != 0) ok = false;
+    if (ok) fdtest::close(table, descriptor);
+    fdtest::destroy(table);
+    erase_file_by_name("fd-cycle");
+    return ok;
+}
+
+bool fd_partial_read_eof(usize) {
+    erase_file_by_name("fd-partial");
+    auto* table = fdtest::create(false);
+    if (!table) return false;
+    bool ok = true;
+    const char data[] = "abcdef";
+    fdtest::Fd descriptor = fdtest::open(
+        table, "fd-partial", fdtest::O_CREAT | fdtest::O_RDWR | fdtest::O_TRUNC, 0600);
+    if (descriptor < 0) ok = false;
+    if (ok && fdtest::write(table, descriptor, data, 6) != 6) ok = false;
+    if (ok) fdtest::close(table, descriptor);
+
+    if (ok) {
+        descriptor = fdtest::open(table, "fd-partial", fdtest::O_RDONLY, 0);
+        if (descriptor < 0) ok = false;
+    }
+    char buffer[8]{};
+    const char* expected[] = {"ab", "cd", "ef"};
+    for (usize i = 0; ok && i < 3; ++i) {
+        const i64 read_size = fdtest::read(table, descriptor, buffer, 2);
+        if (read_size != 2 || memcmp(buffer, expected[i], 2) != 0) ok = false;
+    }
+    if (ok && fdtest::read(table, descriptor, buffer, 2) != 0) ok = false;
+    if (ok) fdtest::close(table, descriptor);
+    fdtest::destroy(table);
+    erase_file_by_name("fd-partial");
+    return ok;
+}
+
+bool fd_dup_shares_offset(usize) {
+    erase_file_by_name("fd-dup");
+    auto* table = fdtest::create(false);
+    if (!table) return false;
+    const usize before = fdtest::open_file_count();
+    bool ok = true;
+    fdtest::Fd writer = fdtest::open(
+        table, "fd-dup", fdtest::O_CREAT | fdtest::O_RDWR | fdtest::O_TRUNC, 0600);
+    if (writer < 0) ok = false;
+    if (ok && fdtest::write(table, writer, "hello", 5) != 5) ok = false;
+    if (ok) fdtest::close(table, writer);
+    fdtest::Fd first = -1;
+    if (ok) {
+        first = fdtest::open(table, "fd-dup", fdtest::O_RDONLY, 0);
+        if (first < 0) ok = false;
+    }
+    fdtest::Fd second = -1;
+    if (ok) {
+        second = fdtest::dup(table, first);
+        if (second < 0 || second == first) ok = false;
+    }
+    char buffer[4]{};
+    i64 r1 = -1;
+    i64 r2 = -1;
+    i64 r3 = -1;
+    if (ok) {
+        r1 = fdtest::read(table, first, buffer, 2);
+        if (r1 != 2 || memcmp(buffer, "he", 2) != 0) ok = false;
+    }
+    if (ok) {
+        r2 = fdtest::read(table, second, buffer, 2);
+        if (r2 != 2 || memcmp(buffer, "ll", 2) != 0) ok = false;
+    }
+    if (ok && fdtest::close(table, first) != 0) ok = false;
+    if (ok) {
+        r3 = fdtest::read(table, second, buffer, 2);
+        if (r3 != 1 || buffer[0] != 'o') ok = false;
+    }
+    if (ok) fdtest::close(table, second);
+    if (fdtest::open_file_count() != before) ok = false;
+    fdtest::destroy(table);
+    erase_file_by_name("fd-dup");
+    return ok;
+}
+
+bool fd_table_isolation_and_inheritance(usize) {
+    erase_file_by_name("fd-iso");
+    auto* first = fdtest::create(false);
+    auto* second = fdtest::create(false);
+    if (!first || !second) {
+        fdtest::destroy(first);
+        fdtest::destroy(second);
+        return false;
+    }
+    bool ok = true;
+    fdtest::Fd descriptor = fdtest::open(
+        first, "fd-iso", fdtest::O_CREAT | fdtest::O_RDWR | fdtest::O_TRUNC, 0600);
+    if (descriptor < 0) ok = false;
+    if (ok && fdtest::write(first, descriptor, "abc", 3) != 3) ok = false;
+    char buffer[4]{};
+    if (ok && fdtest::read(second, descriptor, buffer, 1) != fderr::make(fderr::EBADF))
+        ok = false;
+
+    auto* inherited = fdtest::copy(first);
+    if (!inherited) ok = false;
+    if (ok && fdtest::read(inherited, descriptor, buffer, 1) != 0) ok = false;
+    if (ok && fdtest::write(first, descriptor, "d", 1) != 1) ok = false;
+    // Both descriptors share the same open-file offset, now at EOF.
+    if (ok && fdtest::read(inherited, descriptor, buffer, 1) != 0) ok = false;
+    fdtest::Kind kind = fdtest::Kind::file;
+    u32 flags = 0;
+    u64 offset_first = 0;
+    u64 offset_inherited = 0;
+    if (ok && (!fdtest::describe(first, descriptor, kind, flags, offset_first)
+               || !fdtest::describe(inherited, descriptor, kind, flags, offset_inherited)
+               || offset_first != offset_inherited)) ok = false;
+    if (ok && fdtest::close(first, descriptor) != 0) ok = false;
+    if (ok && fdtest::read(inherited, descriptor, buffer, 1) != 0) ok = false;
+
+    fdtest::destroy(inherited);
+    fdtest::destroy(first);
+    fdtest::destroy(second);
+    erase_file_by_name("fd-iso");
+    return ok;
+}
+
+bool fd_standard_descriptors(usize) {
+    auto* table = fdtest::create(true);
+    if (!table) return false;
+    bool ok = true;
+    fdtest::Kind kind = fdtest::Kind::file;
+    u32 flags = 0;
+    u64 offset = 0;
+    if (!fdtest::describe(table, 0, kind, flags, offset)
+        || kind != fdtest::Kind::console_in
+        || (flags & fdtest::O_ACCMODE) != fdtest::O_RDONLY) ok = false;
+    if (!fdtest::describe(table, 1, kind, flags, offset)
+        || kind != fdtest::Kind::console_out
+        || (flags & fdtest::O_ACCMODE) != fdtest::O_WRONLY) ok = false;
+    if (!fdtest::describe(table, 2, kind, flags, offset)
+        || kind != fdtest::Kind::console_err
+        || (flags & fdtest::O_ACCMODE) != fdtest::O_WRONLY) ok = false;
+
+    fdtest::Fd duplicates[3] = {-1, -1, -1};
+    for (usize i = 0; i < 3; ++i) {
+        duplicates[i] = fdtest::dup(table, static_cast<fdtest::Fd>(i));
+        if (duplicates[i] < 3) ok = false;
+    }
+    for (usize i = 0; i < 3; ++i)
+        if (duplicates[i] >= 0) fdtest::close(table, duplicates[i]);
+
+    const char out[] = "fd stdout ok\n";
+    const char err[] = "fd stderr ok\n";
+    if (ok && fdtest::write(table, 1, out, sizeof(out) - 1)
+            != static_cast<i64>(sizeof(out) - 1)) ok = false;
+    if (ok && fdtest::write(table, 2, err, sizeof(err) - 1)
+            != static_cast<i64>(sizeof(err) - 1)) ok = false;
+    char buffer[2]{};
+    if (ok && fdtest::read(table, 0, buffer, 0) != 0) ok = false;
+    if (ok && fdtest::read(table, 1, buffer, 1) != fderr::make(fderr::EBADF))
+        ok = false;
+    if (ok && fdtest::write(table, 0, buffer, 1) != fderr::make(fderr::EBADF))
+        ok = false;
+    fdtest::destroy(table);
+    return ok;
+}
+
+bool fd_error_paths(usize) {
+    auto* table = fdtest::create(true);
+    if (!table) return false;
+    bool ok = true;
+    char byte = 0;
+    if (fdtest::open(table, "", 0, 0) >= 0) ok = false;
+    if (fdtest::open(table, "fd-missing", fdtest::O_RDONLY, 0)
+        != fderr::make(fderr::ENOENT)) ok = false;
+    if (fdtest::open(table, "fd-missing", 0x80000000U, 0)
+        != fderr::make(fderr::EINVAL)) ok = false;
+    if (fdtest::read(table, -1, &byte, 1) != fderr::make(fderr::EBADF)) ok = false;
+    if (fdtest::write(table, 999, &byte, 1) != fderr::make(fderr::EBADF)) ok = false;
+    if (fdtest::close(table, -1) != fderr::make(fderr::EBADF)) ok = false;
+    if (fdtest::dup(table, -1) != fderr::make(fderr::EBADF)) ok = false;
+    if (fdtest::read(table, 0, nullptr, 1) != fderr::make(fderr::EFAULT)) ok = false;
+    if (fdtest::write(table, 1, nullptr, 1) != fderr::make(fderr::EFAULT)) ok = false;
+
+    nvmfs::NodeId node = 0;
+    nvmfs::Error error;
+    if (nvmfs::create(nvmfs::NodeType::file, "fd-rights", 0, node, error)) {
+        nvmfs::set_rights(node, 0, error);
+        if (fdtest::open(table, "fd-rights", fdtest::O_RDONLY, 0)
+            != fderr::make(fderr::EACCES)) ok = false;
+        nvmfs::set_rights(node, static_cast<u8>(nvmfs::Right::all), error);
+        nvmfs::erase(node, error);
+    }
+    fdtest::destroy(table);
+    return ok;
+}
+
+// The fds program drives open/close/read/write/dup through the SYSCALL entry
+// point, uses int 0x80 for a legacy write, and leaves one descriptor open on
+// exit. The parent verifies the data, EOF/dup semantics, and that the exited
+// task released every open-file description.
+static bool process_spawn_fds(usize) {
+    using nord::arch::scheduler::current_id;
+    using nord::arch::scheduler::wait;
+
+    if (current_id() == 0) return true;
+    process::install_builtins();
+    erase_file_by_name("fd-syscall");
+    erase_file_by_name("fd-leak");
+
+    const char* argv[] = {"fds", nullptr};
+    const char* envp[] = {nullptr};
+    const usize open_before = fdtest::open_file_count();
+    u32 pid = 0;
+    i32 status = -1;
+    u32 child = 0;
+    bool ok = process::spawn("fds", argv, envp, pid) && pid
+        && wait(static_cast<i32>(pid), status, child) && child == pid && status == 0;
+    if (fdtest::open_file_count() != open_before) ok = false;
+
+    nvmfs::NodeInfo data{};
+    if (!nvmfs::find_name("fd-syscall", nvmfs::NodeType::file, data)
+        || data.stream_size != 15
+        || memcmp(data.stream, "fd-syscall-data", 15) != 0) ok = false;
+    nvmfs::NodeInfo leak{};
+    if (!nvmfs::find_name("fd-leak", nvmfs::NodeType::file, leak)
+        || leak.stream_size != 12
+        || memcmp(leak.stream, "fd-leak-data", 12) != 0) ok = false;
+
+    erase_file_by_name("fd-syscall");
+    erase_file_by_name("fd-leak");
+    return ok;
+}
+
+} // namespace
+
+namespace {
+
 // Setting RSP to an invalid value makes the CPU fault while trying to push
 // the exception frame onto that same stack. Delivering the second fault on
 // the broken stack is impossible, so it escalates to #DF and the IST entry
@@ -1335,6 +1605,13 @@ static bool register_once = []() -> bool {
     TestSuite::register_test("process_spawn_argv", 1, &process_spawn_argv);
     TestSuite::register_test("process_spawn_mem", 1, &process_spawn_mem);
     TestSuite::register_test("process_spawn_exec", 1, &process_spawn_exec);
+    TestSuite::register_test("process_spawn_fds", 1, &process_spawn_fds);
+    TestSuite::register_test("fd_open_write_read_cycle", 1, &fd_open_write_read_cycle);
+    TestSuite::register_test("fd_partial_read_eof", 1, &fd_partial_read_eof);
+    TestSuite::register_test("fd_dup_shares_offset", 1, &fd_dup_shares_offset);
+    TestSuite::register_test("fd_table_isolation_and_inheritance", 1, &fd_table_isolation_and_inheritance);
+    TestSuite::register_test("fd_standard_descriptors", 1, &fd_standard_descriptors);
+    TestSuite::register_test("fd_error_paths", 1, &fd_error_paths);
     TestSuite::register_test("scheduler_sleep_wake", 2, &scheduler_sleep_wake);
     TestSuite::register_test("ipc_blocking_receive", 1, &ipc_blocking_receive);
     TestSuite::register_test("nvmfs_node_capacity", 1, &nvmfs_node_capacity);

@@ -117,6 +117,14 @@ bool find_tag(const char* key, const char* value, usize& cursor, NodeId& result)
 bool tag_at(usize& cursor, TagView& result);
 
 bool write(NodeId id, const void* bytes, usize size, bool append, Error& error);
+// Positional read/write helpers used by the open-file-description layer.
+// `read` copies at most `size` bytes from `offset` and reports the byte count.
+// `write_at` writes at `offset` (or at EOF when `append` is set), zero-fills
+// any gap created by a write past EOF, and returns the resulting file offset.
+bool read(NodeId id, usize offset, void* bytes, usize size, usize& read_size,
+          Error& error);
+bool write_at(NodeId id, usize offset, const void* bytes, usize size,
+              bool append, usize& written, usize& new_offset, Error& error);
 bool erase(NodeId id, Error& error);
 const char* type_name(NodeType type);
 bool parse_type(const char* text, NodeType& type);
