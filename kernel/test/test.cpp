@@ -18,6 +18,7 @@
 #include <mm/pmm.hpp>
 #include <mm/task_stack.hpp>
 #include <process/process.hpp>
+#include <process/signals.hpp>
 #include <storage/persistence.hpp>
 
 namespace nord::test {
@@ -29,7 +30,7 @@ static TestInfo g_tests[64];
 
 bool TestSuite::register_test(const char* name, usize iterations, bool (*fn)(usize)) {
     if (g_tests_registered) return false;
-    if (g_test_count >= 40) return false;
+    if (g_test_count >= sizeof(g_tests) / sizeof(g_tests[0])) return false;
     TestInfo& info = g_tests[g_test_count];
     info.name = name;
     info.iterations = iterations;
@@ -1756,6 +1757,320 @@ static bool process_spawn_regs(usize) {
         && status == 0;
 }
 
+
+namespace {
+
+namespace sigtest = nord::process::signals;
+using nord::arch::scheduler::State;
+
+volatile u64 g_signal_child_ready;
+volatile u64 g_signal_sleep_loops;
+volatile u32 g_signal_target_pid;
+volatile i64 g_signal_permission_result;
+nord::fs::fd::Table* volatile g_signal_read_table;
+
+void signal_sleep_forever() {
+    g_signal_child_ready = 1;
+    for (;;) {
+        nord::arch::scheduler::sleep_ms(1000);
+        g_signal_sleep_loops = g_signal_sleep_loops + 1;
+    }
+}
+
+void signal_sleep_owner() {
+    const u32 self = nord::arch::scheduler::current_id();
+    g_signal_permission_result = sigtest::send(self, g_signal_target_pid,
+                                               sigtest::SIGTERM);
+    nord::arch::scheduler::exit_current(
+        g_signal_permission_result == -nord::errno::EPERM ? 0 : 1);
+}
+
+void signal_read_child() {
+    auto* table = nord::fs::fd::create(true);
+    if (!table) nord::arch::scheduler::exit_current(1);
+    g_signal_read_table = table;
+    const u32 self = nord::arch::scheduler::current_id();
+    if (!nord::arch::keyboard::request_focus(self)) {
+        nord::fs::fd::destroy(table);
+        nord::arch::scheduler::exit_current(2);
+    }
+    g_signal_child_ready = 1;
+    char character = 0;
+    (void)nord::fs::fd::read(table, 0, &character, 1);
+    nord::arch::keyboard::release_focus(self);
+    nord::fs::fd::destroy(table);
+    nord::arch::scheduler::exit_current(3);
+}
+
+bool task_state(u32 id, State& state) {
+    for (usize i = 0; i < nord::arch::scheduler::count(); ++i) {
+        nord::arch::scheduler::TaskInfo info{};
+        if (!nord::arch::scheduler::at(i, info) || info.id != id) continue;
+        state = info.state;
+        return true;
+    }
+    return false;
+}
+
+bool wait_for_state(u32 id, State expected, bool& reached) {
+    using nord::arch::scheduler::yield;
+    for (u64 spin = 0; spin < 400000; ++spin) {
+        State state{};
+        if (!task_state(id, state)) { reached = false; return true; }
+        if (state == expected) { reached = true; return true; }
+        yield();
+    }
+    reached = false;
+    return false;
+}
+
+bool reap_child(u32 id, i32 expected) {
+    i32 status = -1;
+    u32 child = 0;
+    return nord::arch::scheduler::wait(static_cast<i32>(id), status, child)
+        && child == id && status == expected;
+}
+
+bool spawn_sleeper(const char* name, u32& id) {
+    g_signal_child_ready = 0;
+    id = 0;
+    if (!nord::arch::scheduler::create(name, &signal_sleep_forever, id)) return false;
+    using nord::arch::scheduler::yield;
+    for (u64 spin = 0; spin < 400000 && !g_signal_child_ready; ++spin) yield();
+    return g_signal_child_ready != 0;
+}
+
+} // namespace
+
+// Argument validation, signal 0 existence checks, invalid numbers and missing
+// PIDs all take the same path as the user-space kill syscall.
+static bool signals_kill_validation(usize) {
+    using nord::arch::scheduler::current_id;
+    if (current_id() == 0) return true;
+
+    u32 id = 0;
+    if (!spawn_sleeper("signal-validation", id)) return false;
+    bool ok = true;
+    if (sigtest::kill(static_cast<i64>(id), 0) != 0) ok = false;
+    if (sigtest::send(0, static_cast<i64>(id), 123) != -nord::errno::EINVAL) ok = false;
+    if (sigtest::send(0, static_cast<i64>(id), -1) != -nord::errno::EINVAL) ok = false;
+    if (sigtest::send(0, 0, sigtest::SIGTERM) != -nord::errno::ESRCH) ok = false;
+    if (sigtest::send(0, 0xFFFFFF00LL, sigtest::SIGTERM) != -nord::errno::ESRCH) ok = false;
+    if (sigtest::send(0, static_cast<i64>(id), sigtest::SIGKILL) != 0) ok = false;
+    ok = ok && reap_child(id, 128 + static_cast<i32>(sigtest::SIGKILL));
+    return ok;
+}
+
+// Every supported signal has default terminate semantics. Repeated posts of a
+// still-pending signal collapse into one bit, and SIGKILL wins over a lower
+// priority signal queued in the same mask.
+static bool signals_default_actions(usize) {
+    using nord::arch::scheduler::current_id;
+    if (current_id() == 0) return true;
+
+    struct Case { u32 signal; i32 status; };
+    const Case cases[] = {
+        {sigtest::SIGTERM, 128 + 15},
+        {sigtest::SIGKILL, 128 + 9},
+        {sigtest::SIGINT, 128 + 2},
+    };
+
+    for (const Case& item : cases) {
+        u32 id = 0;
+        if (!spawn_sleeper("signal-default", id)) return false;
+        if (sigtest::send(0, static_cast<i64>(id), item.signal) != 0) return false;
+        if (sigtest::send(0, static_cast<i64>(id), item.signal) != 0) return false;
+        if (!reap_child(id, item.status)) return false;
+    }
+
+    u32 id = 0;
+    if (!spawn_sleeper("signal-priority", id)) return false;
+    if (sigtest::send(0, static_cast<i64>(id), sigtest::SIGTERM) != 0) return false;
+    if (sigtest::send(0, static_cast<i64>(id), sigtest::SIGKILL) != 0) return false;
+    return reap_child(id, 128 + 9);
+}
+
+// SIGKILL must wake a process parked in sleep_ms and retire it instead of
+// leaving it blocked until its (far) deadline.
+static bool signals_wake_blocked_sleep(usize) {
+    using nord::arch::scheduler::current_id;
+    if (current_id() == 0) return true;
+
+    g_signal_sleep_loops = 0;
+    u32 id = 0;
+    if (!spawn_sleeper("signal-sleep", id)) return false;
+    bool blocked = false;
+    if (!wait_for_state(id, State::blocked, blocked) || !blocked) return false;
+    if (sigtest::send(0, static_cast<i64>(id), sigtest::SIGKILL) != 0) return false;
+    const bool ok = reap_child(id, 128 + 9);
+    return ok && g_signal_sleep_loops == 0;
+}
+
+// A task blocked in descriptor 0 read (keyboard waiter list) is woken by the
+// signal, retired, and leaves neither focus nor a waiter behind.
+static bool signals_wake_blocked_read(usize) {
+    using nord::arch::scheduler::current_id;
+    if (current_id() == 0) return true;
+    if (nord::arch::keyboard::focus_owner() != 0) return true;
+
+    const u64 waiters_before = nord::arch::keyboard::test_waiter_count();
+    const usize files_before = nord::fs::fd::open_file_count();
+    g_signal_child_ready = 0;
+    g_signal_read_table = nullptr;
+    u32 id = 0;
+    if (!nord::arch::scheduler::create("signal-read", &signal_read_child, id))
+        return false;
+    using nord::arch::scheduler::yield;
+    for (u64 spin = 0; spin < 400000 && !g_signal_child_ready; ++spin) yield();
+    if (!g_signal_child_ready) return false;
+
+    bool blocked = false;
+    if (!wait_for_state(id, State::blocked, blocked) || !blocked) return false;
+    if (sigtest::send(0, static_cast<i64>(id), sigtest::SIGKILL) != 0) return false;
+    const bool reaped = reap_child(id, 128 + 9);
+    auto* table = g_signal_read_table;
+    g_signal_read_table = nullptr;
+    nord::fs::fd::destroy(table);
+    return reaped && nord::arch::keyboard::focus_owner() == 0
+        && nord::arch::keyboard::test_waiter_count() == waiters_before
+        && nord::fs::fd::open_file_count() == files_before;
+}
+
+// A task may signal itself and its own children, but not an unrelated sibling.
+static bool signals_permission(usize) {
+    using nord::arch::scheduler::current_id;
+    if (current_id() == 0) return true;
+
+    u32 target = 0;
+    if (!spawn_sleeper("signal-perm-target", target)) return false;
+    g_signal_target_pid = target;
+    g_signal_permission_result = 0;
+
+    u32 sender = 0;
+    if (!nord::arch::scheduler::create("signal-perm-sender", &signal_sleep_owner, sender)) {
+        sigtest::send(0, static_cast<i64>(target), sigtest::SIGKILL);
+        reap_child(target, 128 + 9);
+        return false;
+    }
+    const bool denied = reap_child(sender, 0)
+        && g_signal_permission_result == -nord::errno::EPERM;
+
+    const bool killed = sigtest::send(0, static_cast<i64>(target), sigtest::SIGKILL) == 0
+        && reap_child(target, 128 + 9);
+    return denied && killed;
+}
+
+// Signalling an already-retired PID returns ESRCH and cannot release the same
+// resources twice. The second cycle also proves no page/descriptor leaks.
+static bool signals_isolation_and_resources(usize) {
+    using nord::arch::scheduler::current_id;
+    if (current_id() == 0) return true;
+
+    auto cycle = [&]() -> bool {
+        u32 first = 0;
+        u32 second = 0;
+        if (!spawn_sleeper("signal-iso-a", first)) return false;
+        if (!spawn_sleeper("signal-iso-b", second)) return false;
+        bool blocked_a = false;
+        bool blocked_b = false;
+        if (!wait_for_state(first, State::blocked, blocked_a) || !blocked_a) return false;
+        if (!wait_for_state(second, State::blocked, blocked_b) || !blocked_b) return false;
+
+        if (sigtest::send(0, static_cast<i64>(first), sigtest::SIGTERM) != 0) return false;
+        if (!reap_child(first, 128 + 15)) return false;
+
+        bool still_blocked = false;
+        State state{};
+        if (!task_state(second, state) || state != State::blocked) return false;
+        still_blocked = true;
+
+        if (sigtest::send(0, static_cast<i64>(second), sigtest::SIGKILL) != 0) return false;
+        return still_blocked && reap_child(second, 128 + 9);
+    };
+
+    if (!cycle()) return false;
+    const u64 baseline_pmm = mm::pmm::used_bytes();
+    const usize baseline_tasks = nord::arch::scheduler::count();
+    const usize baseline_fds = nord::fs::fd::open_file_count();
+    if (!cycle()) return false;
+    return mm::pmm::used_bytes() == baseline_pmm
+        && nord::arch::scheduler::count() == baseline_tasks
+        && nord::fs::fd::open_file_count() == baseline_fds;
+}
+
+// Ctrl+C uses the shell's foreground registration. Only that PID is targeted;
+// a background child remains blocked, and an empty foreground is a no-op.
+static bool signals_foreground_target(usize) {
+    using nord::arch::scheduler::current_id;
+    if (current_id() == 0) return true;
+
+    u32 foreground = 0;
+    u32 background = 0;
+    if (!spawn_sleeper("signal-fg", foreground)) return false;
+    if (!spawn_sleeper("signal-bg", background)) return false;
+    bool fg_blocked = false;
+    bool bg_blocked = false;
+    if (!wait_for_state(foreground, State::blocked, fg_blocked) || !fg_blocked)
+        return false;
+    if (!wait_for_state(background, State::blocked, bg_blocked) || !bg_blocked)
+        return false;
+
+    sigtest::set_foreground(foreground);
+    if (!sigtest::interrupt_foreground()) return false;
+    if (!reap_child(foreground, 128 + 2)) return false;
+    sigtest::clear_foreground(foreground);
+
+    State state{};
+    if (!task_state(background, state) || state != State::blocked) return false;
+    sigtest::set_foreground(0);
+    if (sigtest::interrupt_foreground()) return false;
+
+    const bool killed = sigtest::send(0, static_cast<i64>(background), sigtest::SIGKILL) == 0
+        && reap_child(background, 128 + 9);
+    return killed;
+}
+
+// Delivery is deferred to a scheduling safe point: a zombie is not signalable
+// again, and reaping it once returns the original status.
+static bool signals_zombie_repeat(usize) {
+    using nord::arch::scheduler::current_id;
+    if (current_id() == 0) return true;
+
+    u32 id = 0;
+    if (!spawn_sleeper("signal-zombie", id)) return false;
+    if (sigtest::send(0, static_cast<i64>(id), sigtest::SIGKILL) != 0) return false;
+    bool zombie = false;
+    if (!wait_for_state(id, State::zombie, zombie) || !zombie) return false;
+    if (sigtest::send(0, static_cast<i64>(id), sigtest::SIGTERM) != -nord::errno::ESRCH)
+        return false;
+    return reap_child(id, 128 + 9);
+}
+
+// The user-space kill ABI: spawn a child, signal it, verify the exit status,
+// and ensure the built-in images do not leak resources across runs.
+static bool process_spawn_signal(usize) {
+    using nord::arch::scheduler::current_id;
+    using nord::arch::scheduler::wait;
+
+    if (current_id() == 0) return true;
+    process::install_builtins();
+
+    const char* argv[] = {"signal", nullptr};
+    const char* envp[] = {nullptr};
+    auto run = [&]() -> bool {
+        u32 pid = 0;
+        i32 status = -1;
+        u32 child = 0;
+        return process::spawn("signal", argv, envp, pid) && pid
+            && wait(static_cast<i32>(pid), status, child)
+            && child == pid && status == 0;
+    };
+
+    if (!run()) return false;
+    const u64 baseline = mm::pmm::used_bytes();
+    return run() && mm::pmm::used_bytes() == baseline;
+}
+
 static bool syscall_nmi_entry(usize) {
     using nord::arch::cpu::current;
     using nord::arch::scheduler::current_id;
@@ -1828,6 +2143,15 @@ static bool register_once = []() -> bool {
     TestSuite::register_test("process_spawn_fds", 1, &process_spawn_fds);
     TestSuite::register_test("process_spawn_sysret_bad_rsp", 1, &process_spawn_sysret_bad_rsp);
     TestSuite::register_test("process_spawn_regs", 1, &process_spawn_regs);
+    TestSuite::register_test("process_spawn_signal", 1, &process_spawn_signal);
+    TestSuite::register_test("signals_kill_validation", 1, &signals_kill_validation);
+    TestSuite::register_test("signals_default_actions", 1, &signals_default_actions);
+    TestSuite::register_test("signals_wake_blocked_sleep", 1, &signals_wake_blocked_sleep);
+    TestSuite::register_test("signals_wake_blocked_read", 1, &signals_wake_blocked_read);
+    TestSuite::register_test("signals_permission", 1, &signals_permission);
+    TestSuite::register_test("signals_isolation_and_resources", 1, &signals_isolation_and_resources);
+    TestSuite::register_test("signals_zombie_repeat", 1, &signals_zombie_repeat);
+    TestSuite::register_test("signals_foreground_target", 1, &signals_foreground_target);
     TestSuite::register_test("syscall_nmi_entry", 1, &syscall_nmi_entry);
     TestSuite::register_test("fd_stdin_semantics", 1, &fd_stdin_semantics);
     TestSuite::register_test("syscall_return_context", 1, &syscall_return_context);

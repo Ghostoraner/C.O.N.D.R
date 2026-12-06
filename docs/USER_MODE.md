@@ -50,10 +50,36 @@ directly to the console.
 | `17` | `read` | `RDI` descriptor, `RSI` buffer, `RDX` count | bytes read, `0` at EOF, or negative `errno` |
 | `18` | `write` | `RDI` descriptor, `RSI` buffer, `RDX` count | bytes written, or negative `errno` |
 | `19` | `dup` | `RDI` descriptor | new descriptor sharing the open-file description, or negative `errno` |
+| `20` | `kill` | `RDI` pid, `RSI` signal | `0` on success, or `-ESRCH`, `-EINVAL`, `-EPERM` |
 
 Syscall 1 also accepts the descriptor form `write(fd, buffer, count)` when
 `RDI` is a small descriptor and `RSI` is a user pointer; the historical
 `write(buffer, count)` form remains available for existing programs.
+
+## Signals
+
+The first signal iteration implements `SIGINT` (2), `SIGKILL` (9) and
+`SIGTERM` (15) with default terminate semantics. `kill(pid, signal)` posts a
+bit into the target task's per-process pending mask; repeated posts of a
+signal that is still pending collapse into the same bit. `SIGKILL` has the
+highest priority, followed by `SIGINT` and `SIGTERM`, and a terminated task
+exits with status `128 + signal`. `kill(pid, 0)` only performs the existence
+and permission checks.
+
+Without a credential model the sender may signal itself or one of its direct
+children; the kernel may target any live task for terminal-generated signals.
+A missing or zombie PID returns `-ESRCH`, an unsupported number returns
+`-EINVAL`, and a non-owned target returns `-EPERM`. `user/condr.h` provides
+the C declarations for the syscall and signal numbers.
+
+Signals are never delivered by interrupting arbitrary kernel code. The
+scheduler evaluates the pending mask at scheduling boundaries, before a saved
+frame can return to Ring 3 or resume a blocking syscall. Posting a signal to a
+blocked task (keyboard read, `wait`, `sleep_ms`, IPC receive) makes it runnable;
+the scheduler then retires it through the normal zombie/`wait` path, so the
+address space, descriptors, IPC state and keyboard waiter are released exactly
+once. Ctrl+C is decoded in the keyboard IRQ path, never enqueues the character
+`c`, and sends `SIGINT` only to the shell's registered foreground PID.
 
 ## File descriptors
 

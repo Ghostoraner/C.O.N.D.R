@@ -11,6 +11,7 @@
 #include <mm/address_space.hpp>
 #include <mm/heap.hpp>
 #include <mm/task_stack.hpp>
+#include <process/signals.hpp>
 
 namespace nord::arch::scheduler {
 
@@ -33,6 +34,7 @@ struct Task {
     fs::fd::Table* fds;
     u64 switches;
     u64 wake_tick;
+    u32 pending_signals;
     Task* free_next;
     char name[NAME_SIZE];
 };
@@ -245,6 +247,8 @@ static void release_resources(Task* task) {
 }
 
 static void destroy_task(Task* task);
+static void become_zombie_task(Task* task, i32 status);
+static bool deliver_pending_signals(Task* task);
 
 static bool waitable(const Task* task) {
     if (!task->parent) return false;
@@ -394,7 +398,13 @@ Registers* schedule(Registers* frame) {
         g_boot_frame = frame;
     }
 
+    // Pending signals are only evaluated at scheduling boundaries, never by
+    // interrupting arbitrary kernel code. A fatal signal retires the task
+    // before its saved frame can return to user mode or resume a syscall.
+    if (previous) deliver_pending_signals(previous);
+
     Task* next = next_ready();
+    while (next && deliver_pending_signals(next)) next = next_ready();
     if (!next) {
         g_current = nullptr;
         if (previous && previous->state == State::zombie) g_retired_task = previous;
@@ -444,6 +454,38 @@ void wake(u32 id) {
     }
 }
 
+bool signal_target(u32 id, SignalTarget& target) {
+    InterruptGuard guard;
+    for (usize i = 0; i < g_task_capacity; ++i) {
+        Task* task = g_tasks[i];
+        if (!task || !task->active || task->id != id) continue;
+        target = {task->id, task->parent, task->state};
+        return true;
+    }
+    return false;
+}
+
+bool post_signal(u32 id, u32 mask) {
+    InterruptGuard guard;
+    for (usize i = 0; i < g_task_capacity; ++i) {
+        Task* task = g_tasks[i];
+        if (!task || !task->active || task->id != id) continue;
+        if (task->state == State::zombie) return false;
+        // A bitmask collapses repeated deliveries of the same signal while
+        // it is still pending.
+        task->pending_signals |= mask;
+        if (task->state == State::blocked) {
+            // Interruptible waits (sleep, wait, keyboard, IPC) all park the
+            // task in blocked; a fatal signal must make it runnable so the
+            // scheduler can retire it at the next safe point.
+            task->wake_tick = 0;
+            task->state = State::ready;
+        }
+        return true;
+    }
+    return false;
+}
+
 // Sleep is implemented as a timer wakeup: the task blocks and the scheduler
 // scans for expired deadlines on every PIT tick.
 void sleep_ms(u64 milliseconds) {
@@ -472,13 +514,29 @@ void sleep_ms(u64 milliseconds) {
     isr_yield();
 }
 
+static void become_zombie_task(Task* task, i32 status) {
+    if (!task || task->state == State::zombie) return;
+    keyboard::clear_waiter(task->id);
+    task->status = status;
+    task->wake_tick = 0;
+    task->state = State::zombie;
+    if (task->parent) wake(task->parent);
+}
+
+static bool deliver_pending_signals(Task* task) {
+    if (!task || task->state == State::zombie || !task->pending_signals) return false;
+    const u32 signal = process::signals::first_pending(task->pending_signals);
+    task->pending_signals = 0;
+    if (!signal) return false;
+    become_zombie_task(task, static_cast<i32>(128 + signal));
+    // A signal can retire a non-current task whose parent is already gone.
+    // Such a zombie is not observable through wait(), so reclaim it now.
+    if (task != g_current && !waitable(task)) destroy_task(task);
+    return true;
+}
+
 static void become_zombie(i32 status) {
-    if (!g_current) return;
-    keyboard::clear_waiter(g_current->id);
-    g_current->status = status;
-    g_current->wake_tick = 0;
-    g_current->state = State::zombie;
-    if (g_current->parent) wake(g_current->parent);
+    become_zombie_task(g_current, status);
 }
 
 void mark_current_exited(i32 status) {

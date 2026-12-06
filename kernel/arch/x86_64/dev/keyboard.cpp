@@ -3,6 +3,7 @@
 #include <arch/x86_64/cpu/scheduler.hpp>
 #include <arch/x86_64/io.hpp>
 #include <lib/print.hpp>
+#include <process/signals.hpp>
 
 namespace nord::arch::keyboard {
 
@@ -11,6 +12,7 @@ static constexpr u16 STATUS_PORT = 0x64;
 static constexpr usize TEST_WAITER_POOL = 64;
 
 static bool g_shift = false;
+static bool g_ctrl = false;
 static bool g_caps_lock = false;
 static bool g_extended = false;
 static Event g_events[64];
@@ -105,6 +107,10 @@ static bool decode(u8 scan, Event& event) {
     const u8 code = scan & 0x7F;
     if (g_extended) {
         g_extended = false;
+        if (code == 0x1D) {
+            g_ctrl = !released;
+            return false;
+        }
         if (released) return false;
         switch (code) {
         case 0x48: event = {Key::up, 0}; return true;
@@ -121,11 +127,22 @@ static bool decode(u8 scan, Event& event) {
         g_shift = !released;
         return false;
     }
+    if (code == 0x1D) {
+        g_ctrl = !released;
+        return false;
+    }
     if (code == 0x3A && !released) {
         g_caps_lock = !g_caps_lock;
         return false;
     }
     if (released) return false;
+
+    // Ctrl+C generates SIGINT for the shell's foreground process and never
+    // enqueues a normal character. With no foreground process it is ignored.
+    if (g_ctrl && code == 0x2E) {
+        process::signals::interrupt_foreground();
+        return false;
+    }
 
     const bool is_letter = (code >= 0x10 && code <= 0x19)
         || (code >= 0x1E && code <= 0x26)
@@ -259,6 +276,7 @@ void init() {
     outb(STATUS_PORT, 0xAE);
     while (inb(STATUS_PORT) & 0x01) (void)inb(DATA_PORT);
     g_shift = false;
+    g_ctrl = false;
     g_caps_lock = false;
     g_extended = false;
     g_head = 0;

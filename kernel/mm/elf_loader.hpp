@@ -24,5 +24,7 @@ const u8* exec_image(usize& size);
 const u8* fds_image(usize& size);
 const u8* sysret_bad_image(usize& size);
 const u8* regs_image(usize& size);
+const u8* signal_image(usize& size);
+const u8* sig_target_image(usize& size);
 
 }

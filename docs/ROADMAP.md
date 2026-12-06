@@ -53,9 +53,9 @@ Minimum viable **CLI-OS** is complete at **Gate 5**. Phases 6 and 7 are post-CLI
 - [x] Blocking calls: `ipc_receive`, `read_char`, and `sleep_ms` transition tasks to `blocked` and wake via IRQ/IPC rather than busy-waiting.
 - [x] `spawn(path, argv, envp)`: load ELF from storage and initialize user stack per System V ABI.
 - [x] User memory: `brk`/`mmap` (anonymous pages) and safe pointer validation (`copy_from_user`/`copy_to_user`) with page-fault handling.
-- [ ] Per-process file descriptor table: `open`, `close`, `read`, `write`, `dup` (backing `stdin`/`stdout`/`stderr`).
-- [ ] Migrate from `int 0x80` to `syscall`/`sysret` (`MSR_STAR`/`MSR_LSTAR`), keeping `int 0x80` temporarily during migration.
-- [ ] Minimal signals: `kill` and `Ctrl+C` termination for foreground processes.
+- [x] Per-process file descriptor table: `open`, `close`, `read`, `write`, `dup` (backing `stdin`/`stdout`/`stderr`).
+- [x] Migrate from `int 0x80` to `syscall`/`sysret` (`MSR_STAR`/`MSR_LSTAR`), keeping `int 0x80` temporarily during migration.
+- [x] Minimal signals: `kill` and `Ctrl+C` termination for foreground processes.
 - [ ] Versioned syscall specification in `docs/USER_MODE.md` and shared `syscall.h` header.
 
 **Gate 2:** A user program loaded from disk executes with arguments, reads `stdin`, writes `stdout`, exits with a status code collected by `wait`, and survives 100 `spawn`/`exit` cycles with zero memory leaks.

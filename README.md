@@ -181,6 +181,7 @@ per-CPU TSS/IST stacks.
 | 17 | `read` | Read up to `RDX` bytes from a descriptor into a user buffer |
 | 18 | `write` | Write up to `RDX` bytes from a user buffer to a descriptor |
 | 19 | `dup` | Duplicate a descriptor, sharing the open-file offset |
+| 20 | `kill` | Send `SIGINT` (2), `SIGKILL` (9) or `SIGTERM` (15) to `RDI` pid; `0` checks access |
 
 `exit` leaves a zombie record until the parent calls `wait`, which reclaims the
 child's address space, pages, kernel stack and task record. Tasks with no living
@@ -189,6 +190,12 @@ an invalid buffer and `-11` when the caller does not hold focus. While a user
 task holds focus, console input is suspended. Focus is released automatically
 when the task exits. `ipc_receive` and `sleep_ms` block until a message arrives
 or a PIT deadline expires; no syscall busy-waits for its wakeup.
+
+Supported signals use default terminate semantics with exit status
+`128 + signal`; repeated pending posts collapse in a per-process bitmask, and
+`SIGKILL` is delivered first. Posting to a blocked task wakes it, and delivery
+happens at scheduler safe points before returning to user mode. Ctrl+C is
+routed only to the shell's foreground child, not to the shell itself.
 
 Each task has an independent descriptor table. Descriptors 0/1/2 are stdin,
 stdout and stderr; `dup` shares the same open-file description and offset;
@@ -396,6 +403,7 @@ User-программы входят в ядро через `int 0x80` или `s
 | 17 | `read` | Прочитати до `RDX` байтів із дескриптора в буфер користувача |
 | 18 | `write` | Записати до `RDX` байтів із буфера користувача в дескриптор |
 | 19 | `dup` | Дублювати дескриптор зі спільною позицією читання/запису |
+| 20 | `kill` | Надіслати `SIGINT` (2), `SIGKILL` (9) або `SIGTERM` (15) процесу `RDI`; `0` перевіряє доступ |
 
 Native-вход проверяет canonical RIP/RSP и диапазон user-адресов до `SYSRETQ`;
 невалидный контекст завершает задачу, а не загружает его. NMI использует
@@ -410,6 +418,12 @@ Native-вход проверяет canonical RIP/RSP и диапазон user-а
 Пока user-задача держит фокус, ввод в консоль приостановлен. Фокус снимается
 автоматически при завершении задачи. `ipc_receive` и `sleep_ms` блокируют
 задачу до прихода сообщения или тика PIT соответственно.
+
+Підтримані сигнали мають стандартну дію завершення зі статусом `128 + signal`;
+повторні надсилання одного сигналу згортаються в бітовій масці процесу, а
+`SIGKILL` обробляється першим. Надсилання заблокованій задачі розбуджує її, а
+доставка виконується в безпечних точках планувальника перед поверненням у
+user mode. Ctrl+C надсилає сигнал лише foreground-процесу shell.
 
 Кожна задача має незалежну таблицю дескрипторів. Дескриптори 0/1/2 — це stdin,
 stdout і stderr; `dup` поділяє той самий open-file description та позицію;

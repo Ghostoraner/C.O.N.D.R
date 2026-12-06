@@ -12,8 +12,10 @@
 #include <mm/elf_loader.hpp>
 #include <mm/heap.hpp>
 #include <process/process.hpp>
+#include <process/signals.hpp>
 #include <storage/persistence.hpp>
 #include <test/test.hpp>
+#include <nord/errno.hpp>
 #include <nord/types.hpp>
 
 namespace nord::shell {
@@ -114,6 +116,7 @@ static void print_help() {
     kprintf("  sync               write the NVMFS snapshot to disk\n");
     kprintf("  kbd-demo           run the keyboard reader demo on demand\n");
     kprintf("  spawn PATH [ARGS]  load and run an ELF file from NVMFS\n");
+    kprintf("  kill PID [SIG]     send INT/KILL/TERM (or number) to a process\n");
     kprintf("  ist-test           overflow the kernel stack to test double-fault IST\n");
     kprintf("  sys | check | ver | reboot | sd | help | cpuid\n");
     kprintf("  ps                 list kernel tasks\n");
@@ -294,12 +297,53 @@ static void command_kbd_demo() {
         return;
     }
     kprintf("kbd-demo started\n");
+    process::signals::set_foreground(id);
     i32 status = 0;
     u32 child = 0;
     if (!arch::scheduler::wait(static_cast<i32>(id), status, child))
         kprintf("kbd-demo: wait failed\n");
     else
         kprintf("kbd-demo: exit status=%d\n", status);
+    process::signals::clear_foreground(id);
+}
+
+static bool parse_decimal(const char* text, u32& value) {
+    if (!text || !*text) return false;
+    u64 parsed = 0;
+    for (; *text; ++text) {
+        if (*text < '0' || *text > '9') return false;
+        const u32 digit = static_cast<u32>(*text - '0');
+        if (parsed > (~static_cast<u64>(0) - digit) / 10) return false;
+        parsed = parsed * 10 + digit;
+    }
+    if (parsed > 0xFFFFFFFFULL) return false;
+    value = static_cast<u32>(parsed);
+    return true;
+}
+
+static void command_kill(const TokenList& tokens) {
+    u32 pid = 0;
+    if (tokens.count < 2 || tokens.count > 3 || !parse_decimal(tokens.value[1], pid)) {
+        kprintf("usage: kill PID [SIGNAL]\n");
+        return;
+    }
+    u32 signal = process::signals::SIGTERM;
+    if (tokens.count == 3) {
+        if (equal(tokens.value[2], "INT")) signal = process::signals::SIGINT;
+        else if (equal(tokens.value[2], "KILL")) signal = process::signals::SIGKILL;
+        else if (equal(tokens.value[2], "TERM")) signal = process::signals::SIGTERM;
+        else if (!parse_decimal(tokens.value[2], signal)) {
+            kprintf("kill: invalid signal\n");
+            return;
+        }
+    }
+    const i64 result = process::signals::kill(static_cast<i64>(pid),
+                                               static_cast<i64>(signal));
+    if (result == 0) kprintf("kill: signal %u sent to pid %u\n", signal, pid);
+    else if (result == -nord::errno::ESRCH) kprintf("kill: no such process\n");
+    else if (result == -nord::errno::EPERM) kprintf("kill: permission denied\n");
+    else if (result == -nord::errno::EINVAL) kprintf("kill: invalid signal\n");
+    else kprintf("kill: failed (%ld)\n", result);
 }
 
 static void command_spawn(const TokenList& tokens) {
@@ -314,12 +358,15 @@ static void command_spawn(const TokenList& tokens) {
         return;
     }
     kprintf("spawned pid=%u\n", pid);
+    process::signals::set_foreground(pid);
     i32 status = 0;
     u32 child = 0;
     if (!arch::scheduler::wait(static_cast<i32>(pid), status, child)) {
+        process::signals::clear_foreground(pid);
         kprintf("spawn: wait failed\n");
         return;
     }
+    process::signals::clear_foreground(pid);
     kprintf("spawn: pid=%u exit status=%d\n", child, status);
 }
 
@@ -493,6 +540,7 @@ static void execute(const char* input) {
     if (equal(command, "sync")) { command_sync(); return; }
     if (equal(command, "kbd-demo")) { command_kbd_demo(); return; }
     if (equal(command, "spawn")) { command_spawn(tokens); return; }
+    if (equal(command, "kill")) { command_kill(tokens); return; }
     if (equal(command, "ist-test")) { command_ist_test(); return; }
     if (equal(command, "test")) {
         if (nord::test::TestSuite::run_all()) {

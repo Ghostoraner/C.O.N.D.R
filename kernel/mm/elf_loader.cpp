@@ -75,6 +75,10 @@ extern "C" const u8 _binary_build_user_sysret_bad_elf_start[];
 extern "C" const u8 _binary_build_user_sysret_bad_elf_end[];
 extern "C" const u8 _binary_build_user_regs_elf_start[];
 extern "C" const u8 _binary_build_user_regs_elf_end[];
+extern "C" const u8 _binary_build_user_signal_elf_start[];
+extern "C" const u8 _binary_build_user_signal_elf_end[];
+extern "C" const u8 _binary_build_user_sig_target_elf_start[];
+extern "C" const u8 _binary_build_user_sig_target_elf_end[];
 
 static bool fits(u64 offset, u64 length, u64 total) {
     return offset <= total && length <= total - offset;
@@ -286,6 +290,18 @@ const u8* regs_image(usize& size) {
     size = static_cast<usize>(_binary_build_user_regs_elf_end
         - _binary_build_user_regs_elf_start);
     return _binary_build_user_regs_elf_start;
+}
+
+const u8* signal_image(usize& size) {
+    size = static_cast<usize>(_binary_build_user_signal_elf_end
+        - _binary_build_user_signal_elf_start);
+    return _binary_build_user_signal_elf_start;
+}
+
+const u8* sig_target_image(usize& size) {
+    size = static_cast<usize>(_binary_build_user_sig_target_elf_end
+        - _binary_build_user_sig_target_elf_start);
+    return _binary_build_user_sig_target_elf_start;
 }
 
 } // namespace nord::mm::elf_loader

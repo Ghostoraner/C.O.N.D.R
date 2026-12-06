@@ -22,6 +22,12 @@ struct TaskInfo {
     u64 switches;
 };
 
+struct SignalTarget {
+    u32 id;
+    u32 parent;
+    State state;
+};
+
 using Entry = void (*)();
 
 // The task table keeps a dynamically grown index of task pointers while the
@@ -42,6 +48,8 @@ bool create_user(const char* name, mm::address_space::AddressSpace& space,
 void yield();
 void block_current();
 void wake(u32 id);
+bool signal_target(u32 id, SignalTarget& target);
+bool post_signal(u32 id, u32 mask);
 void sleep_ms(u64 milliseconds);
 void mark_current_exited(i32 status);
 [[noreturn]] void exit_current(i32 status);

@@ -63,6 +63,11 @@ def send_keys(monitor, keys):
         time.sleep(0.05)
 
 
+def send_combo(monitor, keys):
+    monitor_command(monitor, f"sendkey {keys} 35")
+    time.sleep(0.1)
+
+
 def spawn_expect(monitor, process, log, command, marker, status, timeout=30):
     send_line(monitor, command)
     text = wait_for_log(process, log, marker, timeout=timeout)
@@ -150,6 +155,21 @@ def main():
         try:
             wait_for_log(process, log, "C.O.N.D.R user-mode IPC: pong")
             wait_for_log(process, log, "condr:/# ")
+
+            # Ctrl+C with no foreground process must be swallowed by the
+            # keyboard layer and leave the shell fully usable.
+            send_combo(monitor, "ctrl-c")
+            send_line(monitor, "ver")
+            wait_for_log(process, log, "C.O.N.D.R. 0.1-dev x86_64")
+
+            # Ctrl+C must signal only the shell's foreground child. The target
+            # parks in sleep_ms, so this also proves the wakeup path works.
+            send_line(monitor, "spawn sig-target")
+            wait_for_log(process, log, "spawned pid=")
+            time.sleep(0.3)
+            send_combo(monitor, "ctrl-c")
+            wait_for_log(process, log, "exit status=130", timeout=30)
+            wait_for_log(process, log, "condr:/# ", timeout=30)
 
             # Storage-backed spawn coverage: load the built-in args ELF from
             # NVMFS and verify that argv/envp were copied onto the System V
@@ -250,8 +270,8 @@ def main():
                 raise RuntimeError("QEMU exited after the double fault (possible reset)")
             if fault.count("kernel booting") != 1:
                 raise RuntimeError("machine rebooted after the double fault")
-            print(f"QEMU integration passed: short ID {object_id}, IPC, disk restore, "
-                  "double-fault IST, and symbol-resolved panic")
+            print(f"QEMU integration passed: short ID {object_id}, IPC, Ctrl+C foreground "
+                  "SIGINT, disk restore, double-fault IST, and symbol-resolved panic")
         finally:
             stop_qemu(process, monitor)
 

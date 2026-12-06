@@ -221,7 +221,6 @@ i64 read(Table* table, Fd descriptor, void* buffer, usize count) {
     if (!table) return err::make(err::EBADF);
     if (count && !buffer) return err::make(err::EFAULT);
 
-    OpenFile* pinned = nullptr;
     {
         sync::LockGuard guard(g_lock);
         if (descriptor < 0 || static_cast<usize>(descriptor) >= MAX_FDS)
@@ -241,22 +240,17 @@ i64 read(Table* table, Fd descriptor, void* buffer, usize count) {
             return static_cast<i64>(read_size);
         }
         if (file->kind != Kind::console_in) return err::make(err::EBADF);
-        ++file->refs;
-        pinned = file;
     }
 
+    // The descriptor table is private to this task and it cannot close the
+    // descriptor while it is parked on the keyboard waiter list. The table's
+    // own reference therefore keeps the open-file description alive without a
+    // separate pin that a signal-driven termination would leak.
     char character = 0;
-    i64 result = 0;
-    if (!arch::keyboard::read_char_for_task(arch::scheduler::current_id(), character)) {
-        result = err::make(err::EAGAIN);
-    } else {
-        *static_cast<char*>(buffer) = character;
-        result = 1;
-    }
-
-    sync::LockGuard guard(g_lock);
-    if (--pinned->refs == 0) free_open(pinned);
-    return result;
+    if (!arch::keyboard::read_char_for_task(arch::scheduler::current_id(), character))
+        return err::make(err::EAGAIN);
+    *static_cast<char*>(buffer) = character;
+    return 1;
 }
 
 i64 write(Table* table, Fd descriptor, const void* buffer, usize count) {

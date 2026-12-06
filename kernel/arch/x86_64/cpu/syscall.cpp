@@ -11,6 +11,7 @@
 #include <mm/address_space.hpp>
 #include <mm/heap.hpp>
 #include <process/process.hpp>
+#include <process/signals.hpp>
 
 extern "C" void syscall_entry();
 
@@ -35,6 +36,7 @@ static constexpr u64 SYS_CLOSE = 16;
 static constexpr u64 SYS_READ = 17;
 static constexpr u64 SYS_FD_WRITE = 18;
 static constexpr u64 SYS_DUP = 19;
+static constexpr u64 SYS_KILL = 20;
 static constexpr usize MAX_WRITE_SIZE = 256;
 static constexpr usize MAX_FD_IO = 4096;
 static constexpr usize MAX_FD_PATH = 64;
@@ -220,6 +222,11 @@ void dispatch(Registers* registers) {
         const fs::fd::Fd descriptor = fs::fd::dup(
             table, static_cast<fs::fd::Fd>(registers->rdi));
         registers->rax = static_cast<u64>(static_cast<i64>(descriptor));
+        return;
+    }
+    if (registers->rax == SYS_KILL) {
+        registers->rax = static_cast<u64>(process::signals::kill(
+            static_cast<i64>(registers->rdi), static_cast<i64>(registers->rsi)));
         return;
     }
     if (registers->rax == SYS_EXIT) {

@@ -106,6 +106,10 @@ void install_builtins() {
     install_builtin("sysret-bad", image, size);
     image = mm::elf_loader::regs_image(size);
     install_builtin("regs", image, size);
+    image = mm::elf_loader::signal_image(size);
+    install_builtin("signal", image, size);
+    image = mm::elf_loader::sig_target_image(size);
+    install_builtin("sig-target", image, size);
 }
 
 }
