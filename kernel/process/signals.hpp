@@ -1,19 +1,15 @@
 #pragma once
+#include <condr/syscall.h>
 #include <nord/types.hpp>
 
 namespace nord::process::signals {
 
 // Minimal signal set for the first POSIX-like iteration. Only default actions
 // are implemented: every supported signal terminates the receiving process.
-enum class Signal : u32 {
-    interrupt = 2,
-    kill      = 9,
-    terminate = 15,
-};
-
-constexpr u32 SIGINT  = static_cast<u32>(Signal::interrupt);
-constexpr u32 SIGKILL = static_cast<u32>(Signal::kill);
-constexpr u32 SIGTERM = static_cast<u32>(Signal::terminate);
+// The public numbers live in <condr/syscall.h>.
+constexpr u32 SIGINT  = CONDR_SIGINT;
+constexpr u32 SIGKILL = CONDR_SIGKILL;
+constexpr u32 SIGTERM = CONDR_SIGTERM;
 
 constexpr u32 bit(u32 number) { return number < 32 ? (1u << number) : 0u; }
 

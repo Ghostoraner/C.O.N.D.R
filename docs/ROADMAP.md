@@ -56,7 +56,7 @@ Minimum viable **CLI-OS** is complete at **Gate 5**. Phases 6 and 7 are post-CLI
 - [x] Per-process file descriptor table: `open`, `close`, `read`, `write`, `dup` (backing `stdin`/`stdout`/`stderr`).
 - [x] Migrate from `int 0x80` to `syscall`/`sysret` (`MSR_STAR`/`MSR_LSTAR`), keeping `int 0x80` temporarily during migration.
 - [x] Minimal signals: `kill` and `Ctrl+C` termination for foreground processes.
-- [ ] Versioned syscall specification in `docs/USER_MODE.md` and shared `syscall.h` header.
+- [x] Versioned syscall specification in `docs/USER_MODE.md` and shared `syscall.h` header.
 
 **Gate 2:** A user program loaded from disk executes with arguments, reads `stdin`, writes `stdout`, exits with a status code collected by `wait`, and survives 100 `spawn`/`exit` cycles with zero memory leaks.
 

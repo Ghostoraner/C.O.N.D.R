@@ -2,9 +2,7 @@ bits 64
 default rel
 global _start
 
-%define SYS_READ 17
-%define SYS_EXIT 2
-
+%include "condr/syscall.inc"
 section .text
 _start:
     mov rax, SYS_READ

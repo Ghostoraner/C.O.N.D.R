@@ -2,6 +2,7 @@ bits 64
 default rel
 global _start
 
+%include "condr/syscall.inc"
 ; Exercises the user-memory syscalls. brk() keeps the exact break byte and only
 ; materializes pages on first touch; shrinking releases fully covered pages and
 ; re-growing returns zero-filled pages. mmap() validates prot/flags, enforces
@@ -9,7 +10,7 @@ global _start
 ; faulting the kernel. Exits with status 0 on success.
 section .text
 _start:
-    mov rax, 13                 ; brk(0) -> current break
+    mov rax, SYS_BRK             ; brk(0) -> current break
     xor rdi, rdi
     int 0x80
     test rax, rax
@@ -17,7 +18,7 @@ _start:
     mov r12, rax
 
     lea rdi, [r12 + 0x3000]     ; grow the heap by three pages
-    mov rax, 13
+    mov rax, SYS_BRK
     int 0x80
     test rax, rax
     js .fail
@@ -36,7 +37,7 @@ _start:
     jne .fail
 
     mov rdi, r12                ; shrink the heap back to its start
-    mov rax, 13
+    mov rax, SYS_BRK
     int 0x80
     test rax, rax
     js .fail
@@ -44,7 +45,7 @@ _start:
     jne .fail
 
     xor rdi, rdi                ; brk(0) must report the exact break
-    mov rax, 13
+    mov rax, SYS_BRK
     int 0x80
     test rax, rax
     js .fail
@@ -52,7 +53,7 @@ _start:
     jne .fail
 
     lea rdi, [r12 + 0x3000]     ; re-grow and verify pages were reclaimed
-    mov rax, 13
+    mov rax, SYS_BRK
     int 0x80
     test rax, rax
     js .fail
@@ -63,7 +64,7 @@ _start:
     jne .fail
 
     lea rdi, [r12 + 0x1235]     ; an unaligned break is kept byte-exact
-    mov rax, 13
+    mov rax, SYS_BRK
     int 0x80
     test rax, rax
     js .fail
@@ -71,7 +72,7 @@ _start:
     cmp rax, r14
     jne .fail
     xor rdi, rdi
-    mov rax, 13
+    mov rax, SYS_BRK
     int 0x80
     test rax, rax
     js .fail
@@ -84,7 +85,7 @@ _start:
     jne .fail
 
     lea rdi, [r12 + 0x1001]     ; shrink into the page, keeping it mapped
-    mov rax, 13
+    mov rax, SYS_BRK
     int 0x80
     test rax, rax
     js .fail
@@ -97,9 +98,9 @@ _start:
 
     xor rdi, rdi                ; mmap(NULL, 0x2000, RW, PRIVATE|ANON)
     mov rsi, 0x2000
-    mov rdx, 3
-    mov r10, 0x22
-    mov rax, 14
+    mov rdx, CONDR_PROT_READ | CONDR_PROT_WRITE
+    mov r10, CONDR_MAP_PRIVATE | CONDR_MAP_ANONYMOUS
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     js .fail
@@ -115,9 +116,9 @@ _start:
 
     xor rdi, rdi                ; a second mmap must return a fresh range
     mov rsi, 0x1000
-    mov rdx, 3
-    mov r10, 0x22
-    mov rax, 14
+    mov rdx, CONDR_PROT_READ | CONDR_PROT_WRITE
+    mov r10, CONDR_MAP_PRIVATE | CONDR_MAP_ANONYMOUS
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     js .fail
@@ -126,27 +127,27 @@ _start:
 
     xor rdi, rdi                ; MAP_SHARED without MAP_PRIVATE is rejected
     mov rsi, 0x1000
-    mov rdx, 3
-    mov r10, 0x21
-    mov rax, 14
+    mov rdx, CONDR_PROT_READ | CONDR_PROT_WRITE
+    mov r10, CONDR_MAP_ANONYMOUS | 0x01
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     jns .fail
 
     xor rdi, rdi                ; missing MAP_ANONYMOUS is rejected
     mov rsi, 0x1000
-    mov rdx, 3
+    mov rdx, CONDR_PROT_READ | CONDR_PROT_WRITE
     xor r10, r10
-    mov rax, 14
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     jns .fail
 
     xor rdi, rdi                ; unknown flag bits are rejected
     mov rsi, 0x1000
-    mov rdx, 3
-    mov r10, 0x8022
-    mov rax, 14
+    mov rdx, CONDR_PROT_READ | CONDR_PROT_WRITE
+    mov r10, CONDR_MAP_PRIVATE | CONDR_MAP_ANONYMOUS | 0x8000
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     jns .fail
@@ -154,26 +155,26 @@ _start:
     xor rdi, rdi                ; unknown prot bits are rejected
     mov rsi, 0x1000
     mov rdx, 8
-    mov r10, 0x22
-    mov rax, 14
+    mov r10, CONDR_MAP_PRIVATE | CONDR_MAP_ANONYMOUS
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     jns .fail
 
     xor rdi, rdi                ; prot high bits are rejected, not truncated
     mov rsi, 0x1000
-    mov rdx, 0x100000003
-    mov r10, 0x22
-    mov rax, 14
+    mov rdx, 0x100000000 | CONDR_PROT_READ | CONDR_PROT_WRITE
+    mov r10, CONDR_MAP_PRIVATE | CONDR_MAP_ANONYMOUS
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     jns .fail
 
     xor rdi, rdi                ; flags high bits are rejected, not truncated
     mov rsi, 0x1000
-    mov rdx, 3
-    mov r10, 0x100000022
-    mov rax, 14
+    mov rdx, CONDR_PROT_READ | CONDR_PROT_WRITE
+    mov r10, 0x100000000 | CONDR_MAP_PRIVATE | CONDR_MAP_ANONYMOUS
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     jns .fail
@@ -181,49 +182,49 @@ _start:
     xor rdi, rdi                ; PROT_NONE mapping succeeds but stays inaccessible
     mov rsi, 0x1000
     xor rdx, rdx
-    mov r10, 0x22
-    mov rax, 14
+    mov r10, CONDR_MAP_PRIVATE | CONDR_MAP_ANONYMOUS
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     js .fail
 
     xor rdi, rdi                ; PROT_READ mapping can be read, not written
     mov rsi, 0x1000
-    mov rdx, 1
-    mov r10, 0x22
-    mov rax, 14
+    mov rdx, CONDR_PROT_READ
+    mov r10, CONDR_MAP_PRIVATE | CONDR_MAP_ANONYMOUS
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     js .fail
     cmp qword [rax], 0
     jne .fail
 
-    mov rax, 1                  ; write() with a kernel pointer must fail safely
+    mov rax, SYS_WRITE           ; write() with a kernel pointer must fail safely
     mov rdi, 0xFFFF800000000000
     mov rsi, 8
     int 0x80
     cmp rax, -1
     jne .fail
 
-    mov rax, 1                  ; write() above brk but inside the slot must fail
+    mov rax, SYS_WRITE           ; write() above brk but inside the slot must fail
     lea rdi, [r12 + 0x100000]
     mov rsi, 8
     int 0x80
     cmp rax, -1
     jne .fail
 
-    mov rax, 1                  ; write(1, message, len)
+    mov rax, SYS_WRITE           ; write(1, message, len)
     lea rdi, [message]
     mov rsi, message_end - message
     int 0x80
 
-    mov rax, 2                  ; exit(0)
+    mov rax, SYS_EXIT            ; exit(0)
     xor rdi, rdi
     int 0x80
     jmp $
 
 .fail:
-    mov rax, 2                  ; exit(1)
+    mov rax, SYS_EXIT            ; exit(1)
     mov rdi, 1
     int 0x80
     jmp $

@@ -2,21 +2,10 @@ bits 64
 default rel
 global _start
 
+%include "condr/syscall.inc"
 ; Exercises the user-space kill ABI: spawn a sleeping child, check existence
-; with signal 0, deliver SIGTERM/SIGKILL/SIGINT, and collect 128+signal from
-; wait. Finishes with ESRCH and EINVAL checks. Exits 0 on success.
-
-%define SYS_WAIT      10
-%define SYS_SLEEP_MS  11
-%define SYS_SPAWN     12
-%define SYS_EXIT      2
-%define SYS_KILL      20
-
-%define SIGINT        2
-%define SIGKILL       9
-%define SIGTERM       15
-%define EINVAL        22
-%define ESRCH         3
+; with signal 0, deliver CONDR_SIGTERM/CONDR_SIGKILL/CONDR_SIGINT, and collect 128+signal from
+; wait. Finishes with CONDR_ESRCH and CONDR_EINVAL checks. Exits 0 on success.
 
 %macro SPAWN_TARGET 0
     mov rax, SYS_SPAWN
@@ -60,36 +49,36 @@ _start:
     syscall
     test rax, rax
     jne .fail
-    KILL_CHECK SIGTERM
+    KILL_CHECK CONDR_SIGTERM
 
     ; The reaped child must no longer be signalable.
     mov rax, SYS_KILL
     mov rdi, r12
     xor rsi, rsi
     syscall
-    cmp rax, -ESRCH
+    cmp rax, -CONDR_ESRCH
     jne .fail
 
     SPAWN_TARGET
-    KILL_CHECK SIGKILL
+    KILL_CHECK CONDR_SIGKILL
 
     SPAWN_TARGET
-    KILL_CHECK SIGINT
+    KILL_CHECK CONDR_SIGINT
 
     ; Unsupported signal numbers are rejected before PID lookup.
     mov rax, SYS_KILL
     mov rdi, 0xFFFFFFF0
     mov rsi, 123
     syscall
-    cmp rax, -EINVAL
+    cmp rax, -CONDR_EINVAL
     jne .fail
 
-    ; A missing PID reports ESRCH.
+    ; A missing PID reports CONDR_ESRCH.
     mov rax, SYS_KILL
     mov rdi, 0xFFFFFFF0
-    mov rsi, SIGTERM
+    mov rsi, CONDR_SIGTERM
     syscall
-    cmp rax, -ESRCH
+    cmp rax, -CONDR_ESRCH
     jne .fail
 
     mov rax, SYS_EXIT

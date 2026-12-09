@@ -1,4 +1,5 @@
 #include <mm/address_space.hpp>
+#include <condr/syscall.h>
 #include <arch/x86_64/cpu/nx.hpp>
 #include <arch/x86_64/io.hpp>
 #include <lib/string.hpp>
@@ -22,13 +23,15 @@ static constexpr vaddr_t USER_STACK_TOP_OFFSET = 0x01000000ULL;
 static constexpr vaddr_t USER_MMAP_OFFSET = 0x10000000ULL;
 static constexpr vaddr_t USER_MMAP_LIMIT_OFFSET = 0x40000000ULL;
 
-static constexpr u32 PROT_READ = 1;
-static constexpr u32 PROT_WRITE = 2;
-static constexpr u32 PROT_EXEC = 4;
-static constexpr u32 PROT_ALLOWED = PROT_READ | PROT_WRITE | PROT_EXEC;
-static constexpr u32 MAP_PRIVATE = 0x02;
-static constexpr u32 MAP_ANONYMOUS = 0x20;
-static constexpr u32 MAP_ALLOWED = MAP_PRIVATE | MAP_ANONYMOUS;
+// mmap() protection and flag bits are part of the public ABI and are defined
+// once in <condr/syscall.h>.
+static constexpr u32 PROT_READ = CONDR_PROT_READ;
+static constexpr u32 PROT_WRITE = CONDR_PROT_WRITE;
+static constexpr u32 PROT_EXEC = CONDR_PROT_EXEC;
+static constexpr u32 PROT_ALLOWED = CONDR_PROT_ALLOWED;
+static constexpr u32 MAP_PRIVATE = CONDR_MAP_PRIVATE;
+static constexpr u32 MAP_ANONYMOUS = CONDR_MAP_ANONYMOUS;
+static constexpr u32 MAP_ALLOWED = CONDR_MAP_ALLOWED;
 
 static bool align_up_page(vaddr_t value, vaddr_t& aligned) {
     if (value > ~static_cast<vaddr_t>(0) - (PAGE_SIZE - 1)) return false;

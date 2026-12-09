@@ -26,7 +26,7 @@ namespace nord::test {
 // Static global variables
 static bool g_tests_registered = false;
 static usize g_test_count = 0;
-static TestInfo g_tests[64];
+static TestInfo g_tests[72];
 
 bool TestSuite::register_test(const char* name, usize iterations, bool (*fn)(usize)) {
     if (g_tests_registered) return false;
@@ -1013,6 +1013,84 @@ static bool syscall_return_context(usize) {
 
     mm::address_space::destroy(space);
     return ok;
+}
+
+// The shared header must expose the frozen ABI version and syscall IDs. This
+// mirrors scripts/check-abi.py at runtime so a bad header fails the on-target
+// test suite as well as the host-side compile check.
+static bool syscall_abi_version_and_ids(usize) {
+    if (SYSCALL_ABI_VERSION_MAJOR != 1 || SYSCALL_ABI_VERSION_MINOR != 0)
+        return false;
+    if (SYSCALL_ABI_VERSION != ((1 << 16) | 0)) return false;
+
+    struct Entry { const char* name; u64 id; };
+    const Entry entries[] = {
+        {"SYS_WRITE", SYS_WRITE},
+        {"SYS_EXIT", SYS_EXIT},
+        {"SYS_SERVICE_REGISTER", SYS_SERVICE_REGISTER},
+        {"SYS_SERVICE_CONNECT", SYS_SERVICE_CONNECT},
+        {"SYS_SERVICE_ACCEPT", SYS_SERVICE_ACCEPT},
+        {"SYS_IPC_SEND", SYS_IPC_SEND},
+        {"SYS_IPC_RECEIVE", SYS_IPC_RECEIVE},
+        {"SYS_READ_CHAR", SYS_READ_CHAR},
+        {"SYS_KBD_FOCUS", SYS_KBD_FOCUS},
+        {"SYS_WAIT", SYS_WAIT},
+        {"SYS_SLEEP_MS", SYS_SLEEP_MS},
+        {"SYS_SPAWN", SYS_SPAWN},
+        {"SYS_BRK", SYS_BRK},
+        {"SYS_MMAP", SYS_MMAP},
+        {"SYS_OPEN", SYS_OPEN},
+        {"SYS_CLOSE", SYS_CLOSE},
+        {"SYS_READ", SYS_READ},
+        {"SYS_FD_WRITE", SYS_FD_WRITE},
+        {"SYS_DUP", SYS_DUP},
+        {"SYS_KILL", SYS_KILL},
+    };
+    const usize count = sizeof(entries) / sizeof(entries[0]);
+    if (count != static_cast<usize>(SYS_ID_LAST_ASSIGNED - SYS_ID_FIRST + 1))
+        return false;
+    for (usize i = 0; i < count; ++i) {
+        if (entries[i].id < SYS_ID_FIRST || entries[i].id > SYS_ID_LAST_ASSIGNED)
+            return false;
+        if (entries[i].id >= SYS_ID_RESERVED_FIRST
+            && entries[i].id <= SYS_ID_RESERVED_LAST) return false;
+        for (usize j = i + 1; j < count; ++j) {
+            if (entries[i].id == entries[j].id) return false;
+        }
+    }
+    // Spot-check the documented IDs so a silent renumbering is rejected.
+    return SYS_WRITE == 1 && SYS_EXIT == 2 && SYS_WAIT == 10
+        && SYS_SPAWN == 12 && SYS_BRK == 13 && SYS_MMAP == 14
+        && SYS_OPEN == 15 && SYS_CLOSE == 16 && SYS_READ == 17
+        && SYS_FD_WRITE == 18 && SYS_DUP == 19 && SYS_KILL == 20;
+}
+
+// Kernel convenience constants must be derived from the shared public header.
+static bool syscall_abi_shared_constants(usize) {
+    namespace fd = nord::fs::fd;
+    namespace sig = nord::process::signals;
+    namespace err = nord::errno;
+    if (fd::MAX_FDS != CONDR_MAX_FDS) return false;
+    if (fd::O_RDONLY != CONDR_O_RDONLY || fd::O_WRONLY != CONDR_O_WRONLY
+        || fd::O_RDWR != CONDR_O_RDWR || fd::O_CREAT != CONDR_O_CREAT
+        || fd::O_EXCL != CONDR_O_EXCL || fd::O_TRUNC != CONDR_O_TRUNC
+        || fd::O_APPEND != CONDR_O_APPEND) return false;
+    if (sig::SIGINT != CONDR_SIGINT || sig::SIGKILL != CONDR_SIGKILL
+        || sig::SIGTERM != CONDR_SIGTERM) return false;
+    if (err::EBADF != CONDR_EBADF || err::EAGAIN != CONDR_EAGAIN
+        || err::EFAULT != CONDR_EFAULT || err::ECHILD != CONDR_ECHILD
+        || err::EMSGSIZE != CONDR_EMSGSIZE || err::ENOSYS != CONDR_ENOSYS)
+        return false;
+    return sizeof(i32) == 4 && sizeof(u64) == 8 && sizeof(i64) == 8;
+}
+
+// An unknown syscall ID must fall through to -ENOSYS. The dispatcher reads the
+// shared SYS_* constants, so this also exercises the header wiring.
+static bool syscall_abi_unknown_id(usize) {
+    nord::arch::Registers registers{};
+    registers.rax = 0x7FFFFFFFULL;
+    nord::arch::syscall::dispatch(&registers);
+    return registers.rax == static_cast<u64>(nord::errno::make(nord::errno::ENOSYS));
 }
 
 static bool address_space_copy_invalid(usize) {
@@ -2155,6 +2233,9 @@ static bool register_once = []() -> bool {
     TestSuite::register_test("syscall_nmi_entry", 1, &syscall_nmi_entry);
     TestSuite::register_test("fd_stdin_semantics", 1, &fd_stdin_semantics);
     TestSuite::register_test("syscall_return_context", 1, &syscall_return_context);
+    TestSuite::register_test("syscall_abi_version_and_ids", 1, &syscall_abi_version_and_ids);
+    TestSuite::register_test("syscall_abi_shared_constants", 1, &syscall_abi_shared_constants);
+    TestSuite::register_test("syscall_abi_unknown_id", 1, &syscall_abi_unknown_id);
     TestSuite::register_test("fd_open_write_read_cycle", 1, &fd_open_write_read_cycle);
     TestSuite::register_test("fd_partial_read_eof", 1, &fd_partial_read_eof);
     TestSuite::register_test("fd_dup_shares_offset", 1, &fd_dup_shares_offset);

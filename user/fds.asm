@@ -2,41 +2,30 @@ bits 64
 default rel
 global _start
 
+%include "condr/syscall.inc"
 ; Exercises the per-process descriptor table through both entry paths:
 ;   * int 0x80 for the legacy console write ABI
 ;   * syscall/sysret for open/close/read/write/dup
 ; Exits with status 0 on success.
 
-%define SYS_OPEN      15
-%define SYS_CLOSE     16
-%define SYS_READ      17
-%define SYS_WRITE_FD  18
-%define SYS_DUP       19
-%define SYS_EXIT      2
-%define SYS_LEGACY_WRITE 1
-
-%define O_RDWR   2
-%define O_CREAT  0x40
-%define O_TRUNC  0x200
-
 section .text
 _start:
     sub rsp, 64
-    mov rax, SYS_LEGACY_WRITE
+    mov rax, SYS_WRITE
     lea rdi, [start_message]
     mov rsi, start_message_end - start_message
     int 0x80
 
     mov rax, SYS_OPEN
     lea rdi, [path]
-    mov rsi, O_RDWR | O_CREAT | O_TRUNC
+    mov rsi, CONDR_O_RDWR | CONDR_O_CREAT | CONDR_O_TRUNC
     xor rdx, rdx
     syscall
     test rax, rax
     js .fail
     mov r12, rax
 
-    mov rax, SYS_WRITE_FD
+    mov rax, SYS_FD_WRITE
     mov rdi, r12
     lea rsi, [data]
     mov rdx, data_len
@@ -107,7 +96,7 @@ _start:
     jne .fail
 
     ; Writing through a read-only descriptor is rejected.
-    mov rax, SYS_WRITE_FD
+    mov rax, SYS_FD_WRITE
     mov rdi, r12
     lea rsi, [data]
     mov rdx, data_len
@@ -144,7 +133,7 @@ _start:
     test rax, rax
     jns .fail
 
-    mov rax, SYS_WRITE_FD
+    mov rax, SYS_FD_WRITE
     mov rdi, 0x100000000
     lea rsi, [data]
     mov rdx, data_len
@@ -170,7 +159,7 @@ _start:
     test rax, rax
     jns .fail
 
-    mov rax, SYS_WRITE_FD
+    mov rax, SYS_FD_WRITE
     mov rdi, 1
     mov rsi, 0xFFFF800000000000
     mov rdx, 4
@@ -185,7 +174,7 @@ _start:
     js .fail
 
     ; Standard descriptors are installed and writable.
-    mov rax, SYS_WRITE_FD
+    mov rax, SYS_FD_WRITE
     mov rdi, 1
     lea rsi, [stdout_message]
     mov rdx, stdout_message_end - stdout_message
@@ -193,7 +182,7 @@ _start:
     cmp rax, stdout_message_end - stdout_message
     jne .fail
 
-    mov rax, SYS_WRITE_FD
+    mov rax, SYS_FD_WRITE
     mov rdi, 2
     lea rsi, [stderr_message]
     mov rdx, stderr_message_end - stderr_message
@@ -214,14 +203,14 @@ _start:
     ; task exits; the parent test checks that no open-file description leaks.
     mov rax, SYS_OPEN
     lea rdi, [leak_path]
-    mov rsi, O_RDWR | O_CREAT | O_TRUNC
+    mov rsi, CONDR_O_RDWR | CONDR_O_CREAT | CONDR_O_TRUNC
     xor rdx, rdx
     syscall
     test rax, rax
     js .fail
     mov r12, rax
 
-    mov rax, SYS_WRITE_FD
+    mov rax, SYS_FD_WRITE
     mov rdi, r12
     lea rsi, [leak_data]
     mov rdx, leak_data_len

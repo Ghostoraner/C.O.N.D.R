@@ -1,4 +1,5 @@
 #pragma once
+#include <condr/syscall.h>
 #include <fs/nvmfs.hpp>
 #include <nord/types.hpp>
 
@@ -6,20 +7,22 @@ namespace nord::fs::fd {
 
 using Fd = i32;
 
-constexpr Fd INVALID = -1;
-constexpr usize MAX_FDS = 128;
+// The descriptor limit and open flags are part of the public syscall ABI and
+// are defined once in <condr/syscall.h>.
+constexpr Fd INVALID = CONDR_INVALID_FD;
+constexpr usize MAX_FDS = CONDR_MAX_FDS;
 
 // open(2)-style flags. The access mode is the low two bits.
-constexpr u32 O_RDONLY = 0;
-constexpr u32 O_WRONLY = 1;
-constexpr u32 O_RDWR   = 2;
-constexpr u32 O_ACCMODE = 3;
-constexpr u32 O_CREAT  = 0x0040;
-constexpr u32 O_EXCL   = 0x0080;
-constexpr u32 O_TRUNC  = 0x0200;
-constexpr u32 O_APPEND = 0x0400;
+constexpr u32 O_RDONLY = CONDR_O_RDONLY;
+constexpr u32 O_WRONLY = CONDR_O_WRONLY;
+constexpr u32 O_RDWR   = CONDR_O_RDWR;
+constexpr u32 O_ACCMODE = CONDR_O_ACCMODE;
+constexpr u32 O_CREAT  = CONDR_O_CREAT;
+constexpr u32 O_EXCL   = CONDR_O_EXCL;
+constexpr u32 O_TRUNC  = CONDR_O_TRUNC;
+constexpr u32 O_APPEND = CONDR_O_APPEND;
 
-constexpr u32 O_ALLOWED = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND;
+constexpr u32 O_ALLOWED = CONDR_O_ALLOWED;
 
 enum class Kind : u8 {
     file,

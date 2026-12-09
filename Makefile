@@ -1,4 +1,5 @@
 CXX     := $(shell command -v x86_64-elf-g++ 2>/dev/null || command -v g++)
+CC      := $(shell command -v x86_64-elf-gcc 2>/dev/null || command -v gcc)
 PYTHON  ?= python3
 LD      := $(shell command -v x86_64-elf-ld 2>/dev/null || command -v ld)
 AS      := nasm
@@ -34,9 +35,9 @@ CXXFLAGS := \
 	-mno-red-zone -mcmodel=kernel \
 	-mno-80387 -mno-mmx -mno-sse -mno-sse2 \
 	-Wall -Wextra -Wno-unused-parameter \
-	-Ikernel -Ikernel/include
+	-Ikernel -Ikernel/include -Iinclude
 
-ASFLAGS  := -f elf64 -g -F dwarf
+ASFLAGS  := -f elf64 -g -F dwarf -Iinclude
 
 LDFLAGS  := \
 	-nostdlib -static -z max-page-size=0x1000 -z noexecstack \
@@ -74,7 +75,7 @@ SYMBOL_SRC := $(BUILD)/generated/kernel_symbols.cpp
 SYMBOL_OBJ := $(BUILD)/generated/kernel_symbols.o
 DEPS    := $(CXX_SRC:%.cpp=$(BUILD)/%.d)
 
-.PHONY: all kernel iso usb-iso run debug test clean distclean limine
+.PHONY: all kernel iso usb-iso run debug test abi-check clean distclean limine
 
 all: kernel
 
@@ -104,7 +105,7 @@ $(BUILD)/%.o: %.cpp
 	@echo "  CXX   $<"
 
 # Also builds user/*.asm into build/user/*.o
-$(BUILD)/%.o: %.asm
+$(BUILD)/%.o: %.asm include/condr/syscall.inc
 	@mkdir -p $(dir $@)
 	@$(AS) $(ASFLAGS) $< -o $@
 	@echo "  AS    $<"
@@ -231,7 +232,14 @@ run: iso
 debug: iso
 	./scripts/run-qemu.sh $(ISO) -s -S
 
-test: iso
+abi-check:
+	python3 scripts/check-abi.py
+	$(CC) -std=c11 -Wall -Wextra -Werror -Iinclude -x c -fsyntax-only scripts/abi_header_test.c
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -Iinclude -x c++ -fsyntax-only scripts/abi_header_test.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Iinclude -Iuser -x c -fsyntax-only scripts/abi_user_wrapper_test.c
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -Iinclude -Iuser -x c++ -fsyntax-only scripts/abi_user_wrapper_test.c
+
+test: iso abi-check
 	python3 scripts/test-qemu.py $(ISO)
 
 clean:

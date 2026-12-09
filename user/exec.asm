@@ -2,6 +2,7 @@ bits 64
 default rel
 global _start
 
+%include "condr/syscall.inc"
 ; Real protection tests. Each mode maps one anonymous page and then performs a
 ; genuine Ring 3 access:
 ;   exec (default)  PROT_READ|PROT_WRITE|PROT_EXEC, write a tiny stub and call it
@@ -31,9 +32,9 @@ _start:
 .exec:
     xor rdi, rdi                ; mmap(NULL, 0x1000, RWX, PRIVATE|ANON)
     mov rsi, 0x1000
-    mov rdx, 7
-    mov r10, 0x22
-    mov rax, 14
+    mov rdx, CONDR_PROT_READ | CONDR_PROT_WRITE | CONDR_PROT_EXEC
+    mov r10, CONDR_MAP_PRIVATE | CONDR_MAP_ANONYMOUS
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     js .fail
@@ -42,12 +43,12 @@ _start:
     mov dword [r15], 0x00C3C031 ; xor eax, eax; ret
     call r15
 
-    mov rax, 1                  ; write(1, exec_message, len)
+    mov rax, SYS_WRITE          ; write(1, exec_message, len)
     lea rdi, [exec_message]
     mov rsi, exec_message_end - exec_message
     int 0x80
 
-    mov rax, 2                  ; exit(0)
+    mov rax, SYS_EXIT           ; exit(0)
     xor rdi, rdi
     int 0x80
     jmp $
@@ -55,15 +56,15 @@ _start:
 .read:
     xor rdi, rdi                ; mmap(NULL, 0x1000, PROT_READ, PRIVATE|ANON)
     mov rsi, 0x1000
-    mov rdx, 1
-    mov r10, 0x22
-    mov rax, 14
+    mov rdx, CONDR_PROT_READ
+    mov r10, CONDR_MAP_PRIVATE | CONDR_MAP_ANONYMOUS
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     js .fail
     mov r15, rax
 
-    mov rax, 1                  ; write(1, read_message, len)
+    mov rax, SYS_WRITE          ; write(1, read_message, len)
     lea rdi, [read_message]
     mov rsi, read_message_end - read_message
     int 0x80
@@ -75,14 +76,14 @@ _start:
     xor rdi, rdi                ; mmap(NULL, 0x1000, PROT_NONE, PRIVATE|ANON)
     mov rsi, 0x1000
     xor rdx, rdx
-    mov r10, 0x22
-    mov rax, 14
+    mov r10, CONDR_MAP_PRIVATE | CONDR_MAP_ANONYMOUS
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     js .fail
     mov r15, rax
 
-    mov rax, 1                  ; write(1, none_message, len)
+    mov rax, SYS_WRITE          ; write(1, none_message, len)
     lea rdi, [none_message]
     mov rsi, none_message_end - none_message
     int 0x80
@@ -93,9 +94,9 @@ _start:
 .write:
     xor rdi, rdi                ; mmap(NULL, 0x1000, PROT_READ, PRIVATE|ANON)
     mov rsi, 0x1000
-    mov rdx, 1
-    mov r10, 0x22
-    mov rax, 14
+    mov rdx, CONDR_PROT_READ
+    mov r10, CONDR_MAP_PRIVATE | CONDR_MAP_ANONYMOUS
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     js .fail
@@ -103,7 +104,7 @@ _start:
 
     mov cl, [r15]               ; materialize the read-only page
 
-    mov rax, 1                  ; write(1, write_message, len)
+    mov rax, SYS_WRITE          ; write(1, write_message, len)
     lea rdi, [write_message]
     mov rsi, write_message_end - write_message
     int 0x80
@@ -115,14 +116,14 @@ _start:
     xor rdi, rdi                ; mmap(NULL, 0x1000, PROT_NONE, PRIVATE|ANON)
     mov rsi, 0x1000
     xor rdx, rdx
-    mov r10, 0x22
-    mov rax, 14
+    mov r10, CONDR_MAP_PRIVATE | CONDR_MAP_ANONYMOUS
+    mov rax, SYS_MMAP
     int 0x80
     test rax, rax
     js .fail
     mov r15, rax
 
-    mov rax, 1                  ; write(1, prnone_message, len)
+    mov rax, SYS_WRITE          ; write(1, prnone_message, len)
     lea rdi, [prnone_message]
     mov rsi, prnone_message_end - prnone_message
     int 0x80
@@ -131,7 +132,7 @@ _start:
     jmp .fail
 
 .fail:
-    mov rax, 2                  ; exit(1)
+    mov rax, SYS_EXIT           ; exit(1)
     mov rdi, 1
     int 0x80
     jmp $

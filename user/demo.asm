@@ -2,11 +2,12 @@ bits 64
 default rel
 global _start
 
+%include "condr/syscall.inc"
 section .text
 _start:
     sub rsp, 64
 
-    mov rax, 3
+    mov rax, SYS_SERVICE_REGISTER
     lea rdi, [service_name]
     mov rsi, service_name_end - service_name
     int 0x80
@@ -14,7 +15,7 @@ _start:
     js .exit_failure
     mov [rsp], rax
 
-    mov rax, 4
+    mov rax, SYS_SERVICE_CONNECT
     lea rdi, [service_name]
     mov rsi, service_name_end - service_name
     int 0x80
@@ -22,14 +23,14 @@ _start:
     js .exit_failure
     mov [rsp + 8], rax
 
-    mov rax, 5
+    mov rax, SYS_SERVICE_ACCEPT
     mov rdi, [rsp]
     int 0x80
     test rax, rax
     js .exit_failure
     mov [rsp + 16], rax
 
-    mov rax, 6
+    mov rax, SYS_IPC_SEND
     mov rdi, [rsp + 8]
     lea rsi, [request]
     mov rdx, request_end - request
@@ -37,7 +38,7 @@ _start:
     test rax, rax
     js .exit_failure
 
-    mov rax, 7
+    mov rax, SYS_IPC_RECEIVE
     mov rdi, [rsp + 16]
     lea rsi, [rsp + 32]
     mov rdx, 64
@@ -45,7 +46,7 @@ _start:
     test rax, rax
     js .exit_failure
 
-    mov rax, 6
+    mov rax, SYS_IPC_SEND
     mov rdi, [rsp + 16]
     lea rsi, [response]
     mov rdx, response_end - response
@@ -53,7 +54,7 @@ _start:
     test rax, rax
     js .exit_failure
 
-    mov rax, 7
+    mov rax, SYS_IPC_RECEIVE
     mov rdi, [rsp + 8]
     lea rsi, [rsp + 32]
     mov rdx, 64
@@ -62,27 +63,27 @@ _start:
     js .exit_failure
     mov rsi, rax
 
-    mov rax, 1
+    mov rax, SYS_WRITE
     lea rdi, [success_message]
     mov rsi, success_message_end - success_message
     int 0x80
 
-    mov rax, 1
+    mov rax, SYS_WRITE
     lea rdi, [rsp + 32]
     mov rsi, 4
     int 0x80
 
-    mov rax, 1
+    mov rax, SYS_WRITE
     lea rdi, [newline]
     mov rsi, 1
     int 0x80
 
-    mov rax, 2
+    mov rax, SYS_EXIT
     xor rdi, rdi
     int 0x80
 
 .exit_failure:
-    mov rax, 2
+    mov rax, SYS_EXIT
     mov rdi, 1
     int 0x80
     jmp $

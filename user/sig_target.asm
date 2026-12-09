@@ -2,10 +2,9 @@ bits 64
 default rel
 global _start
 
+%include "condr/syscall.inc"
 ; A foreground/child process used by the signal tests. It parks in sleep_ms
 ; forever until a signal retires it.
-
-%define SYS_SLEEP_MS 11
 
 section .text
 _start:

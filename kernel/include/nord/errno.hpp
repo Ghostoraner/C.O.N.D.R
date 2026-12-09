@@ -1,42 +1,46 @@
 #pragma once
+#include <condr/syscall.h>
 #include <nord/types.hpp>
 
 namespace nord::errno {
 
 // Unified error codes used by the file-descriptor layer and the newer
 // syscall interface. Syscalls return the negated value, so -EBADF etc.
-constexpr i64 EPERM    = 1;
-constexpr i64 ENOENT   = 2;
-constexpr i64 ESRCH    = 3;
-constexpr i64 EINTR    = 4;
-constexpr i64 EIO      = 5;
-constexpr i64 ENXIO    = 6;
-constexpr i64 E2BIG    = 7;
-constexpr i64 ENOEXEC  = 8;
-constexpr i64 EBADF    = 9;
-constexpr i64 ECHILD   = 10;
-constexpr i64 EAGAIN   = 11;
-constexpr i64 ENOMEM   = 12;
-constexpr i64 EACCES   = 13;
-constexpr i64 EFAULT   = 14;
-constexpr i64 EBUSY    = 16;
-constexpr i64 EEXIST   = 17;
-constexpr i64 EXDEV    = 18;
-constexpr i64 ENODEV   = 19;
-constexpr i64 ENOTDIR  = 20;
-constexpr i64 EISDIR   = 21;
-constexpr i64 EINVAL   = 22;
-constexpr i64 ENFILE   = 23;
-constexpr i64 EMFILE   = 24;
-constexpr i64 ENOTTY   = 25;
-constexpr i64 EFBIG    = 27;
-constexpr i64 ENOSPC   = 28;
-constexpr i64 ESPIPE   = 29;
-constexpr i64 EROFS    = 30;
-constexpr i64 EPIPE    = 32;
-constexpr i64 ENAMETOOLONG = 36;
-constexpr i64 ENOSYS   = 38;
-constexpr i64 ENOTSUP  = 95;
+// The numeric values are part of the public ABI and live in
+// <condr/syscall.h>; these names are the kernel-side aliases.
+constexpr i64 EPERM    = CONDR_EPERM;
+constexpr i64 ENOENT   = CONDR_ENOENT;
+constexpr i64 ESRCH    = CONDR_ESRCH;
+constexpr i64 EINTR    = CONDR_EINTR;
+constexpr i64 EIO      = CONDR_EIO;
+constexpr i64 ENXIO    = CONDR_ENXIO;
+constexpr i64 E2BIG    = CONDR_E2BIG;
+constexpr i64 ENOEXEC  = CONDR_ENOEXEC;
+constexpr i64 EBADF    = CONDR_EBADF;
+constexpr i64 ECHILD   = CONDR_ECHILD;
+constexpr i64 EAGAIN   = CONDR_EAGAIN;
+constexpr i64 ENOMEM   = CONDR_ENOMEM;
+constexpr i64 EACCES   = CONDR_EACCES;
+constexpr i64 EFAULT   = CONDR_EFAULT;
+constexpr i64 EBUSY    = CONDR_EBUSY;
+constexpr i64 EEXIST   = CONDR_EEXIST;
+constexpr i64 EXDEV    = CONDR_EXDEV;
+constexpr i64 ENODEV   = CONDR_ENODEV;
+constexpr i64 ENOTDIR  = CONDR_ENOTDIR;
+constexpr i64 EISDIR   = CONDR_EISDIR;
+constexpr i64 EINVAL   = CONDR_EINVAL;
+constexpr i64 ENFILE   = CONDR_ENFILE;
+constexpr i64 EMFILE   = CONDR_EMFILE;
+constexpr i64 ENOTTY   = CONDR_ENOTTY;
+constexpr i64 EFBIG    = CONDR_EFBIG;
+constexpr i64 ENOSPC   = CONDR_ENOSPC;
+constexpr i64 ESPIPE   = CONDR_ESPIPE;
+constexpr i64 EROFS    = CONDR_EROFS;
+constexpr i64 EPIPE    = CONDR_EPIPE;
+constexpr i64 ENAMETOOLONG = CONDR_ENAMETOOLONG;
+constexpr i64 ENOSYS   = CONDR_ENOSYS;
+constexpr i64 EMSGSIZE = CONDR_EMSGSIZE;
+constexpr i64 ENOTSUP  = CONDR_ENOTSUP;
 
 constexpr i64 make(i64 code) { return -code; }
 

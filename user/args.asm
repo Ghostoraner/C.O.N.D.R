@@ -2,6 +2,7 @@ bits 64
 default rel
 global _start
 
+%include "condr/syscall.inc"
 ; Prints every argv and envp entry, then exits with argc as the status. The
 ; spawn test uses the status to confirm that the System V initial stack was
 ; built with the expected number of arguments.
@@ -30,7 +31,7 @@ _start:
     jmp .env_loop
 
 .done:
-    mov rax, 2                  ; exit(argc)
+    mov rax, SYS_EXIT          ; exit(argc)
     mov rdi, r12
     int 0x80
     jmp $
@@ -45,9 +46,9 @@ print_line:
     inc rsi
     jmp .length
 .write:
-    mov rax, 1                  ; write(rdi, rsi)
+    mov rax, SYS_WRITE         ; write(rdi, rsi)
     int 0x80
-    mov rax, 1
+    mov rax, SYS_WRITE
     lea rdi, [newline]
     mov rsi, 1
     int 0x80
