@@ -2,17 +2,16 @@
   <img src="docs/assets/condr-logo.jpg" alt="C.O.N.D.R. — Command Operating Node Data Router" width="900">
 </p>
 
-
-[![Build kernel](https://github.com/Ghostoraner/C.O.N.D.R/actions/workflows/build.yml/badge.svg)](https://github.com/Ghostoraner/C.O.N.D.R/actions/workflows/build.yml)[![Project](https://badgen.net/badge/Project/experimental/orange)](https://://github.comGhostoraner/C.O.N.D.R)
+[![Build kernel](https://github.com/Ghostoraner/C.O.N.D.R/actions/workflows/build.yml/badge.svg)](https://github.com/Ghostoraner/C.O.N.D.R/actions/workflows/build.yml)
+[![Project](https://badgen.net/badge/Project/experimental/orange)](https://github.com/Ghostoraner/C.O.N.D.R)
 ![C++23](https://badgen.net/badge/C++/23/blue)
 ![NASM](https://badgen.net/badge/Assembly/NASM/grey)
 ![Freestanding](https://badgen.net/badge/Environment/Freestanding/black)
 ![Arch](https://badgen.net/badge/Architecture/x86_64/grey)
 ![Boot](https://badgen.net/badge/Boot/Limine/purple)
 ![QEMU](https://badgen.net/badge/Emulator/QEMU/orange)
-[![Last Commit](https://badgen.net/github/last-commit/Ghostoraner/C.O.N.D.R)](https://://github.comGhostoraner/C.O.N.D.R/commits/main)
+[![Last Commit](https://badgen.net/github/last-commit/Ghostoraner/C.O.N.D.R)](https://github.com/Ghostoraner/C.O.N.D.R/commits/main)
 [![License](https://badgen.net/badge/License/MIT/green)](LICENSE)
-
 
 # C.O.N.D.R.
 
@@ -66,7 +65,6 @@ and UEFI systems.
 - Kernel-level automated unit testing framework (`kernel/test/`) covering PMM and heap boundary cases, address spaces and `brk`/`mmap` demand paging with permission/negative-case and leak checks, scheduler growth and blocking sleep, process lifecycle and reclamation, NVMFS registry growth, IPC queue saturation and blocking receive, snapshot corruption rejection, keyboard queue, scalable waiter list, full `read_char` block/wake cycle and focus rules
 
 - Freestanding command tokenizer with quoted arguments
-
 
 ## Build and run
 
@@ -276,7 +274,6 @@ x86, написанная на freestanding C++23 и NASM. Загружаетс�
 * Переназначенный PIC 8259, тики PIT 100 Гц и очередь ввода PS/2 через IRQ
 * Однопроцессорный планировщик задач ядра с вытеснением по таймеру и отдельными стеками (`nord::arch::scheduler`); индекс задач растёт динамически, а записи задач берутся из настраиваемого slab-кэша
 * Жизненный цикл процесса с состояниями `ready`/`running`/`blocked`/`zombie`, `exit(status)` и `wait`, а также полное освобождение адресного пространства, страниц и стека ядра
-
 * Блокирующие `ipc_receive`, `read_char` и `sleep_ms`: задачи переходят в `blocked` и просыпаются по IPC, IRQ клавиатуры или дедлайну PIT без busy-wait
 * Пользовательские задачи Ring 3 с собственными адресными пространствами и загрузчиком ELF64
 * Поддержка `spawn(path, argv, envp)`: загрузка ELF64 из NVMFS и построение начального стека System V AMD64 с argv, envp и auxiliary vector
@@ -288,9 +285,7 @@ x86, написанная на freestanding C++23 и NASM. Загружаетс�
 * Ввод с PS/2-клавиатуры и графическая командная консоль
 * Ввод с клавиатуры для user mode: одна пользовательская задача может взять фокус клавиатуры, читать символы блокирующим syscall и вернуть фокус консоли; списки ожидания на стеке задач не ограничивают число читателей
 * Архитектура 32-битных `NodeId` (`u32`), интегрированная в IPC, права возможностей и хранилище NVMFS
-
 * Динамические реестры узлов и тегов NVMFS на куче ядра вместо фиксированных таблиц
-
 * Спинлоки с отключением вытеснения вокруг PMM, NVMFS и состояния IPC; каждое IPC-соединение получает собственную пару endpoint'ов
 * Абстракция блочных устройств (`BlockDevice`) с регистрацией драйвера VirtIO-blk
 * Двухслотовый механизм снапшотов NVMFS с защитой CRC поверх блочного слоя
@@ -397,13 +392,13 @@ User-программы входят в ядро через `int 0x80` или `s
 | 11 | `sleep_ms` | Спать `RDI` миллисекунд, просыпаясь по тику PIT |
 | 12 | `spawn` | Загрузить ELF из NVMFS (`RDI` путь, `RSI` argv, `RDX` envp) и вернуть pid ребёнка |
 | 13 | `brk` | Установить границу программы (`RDI`; `0` — запрос текущей) |
-| 14 | `mmap` | Створити анонімні сторінки на вимогу (`RDI` підказка, `RSI` довжина, `RDX` prot, `R10` flags) |
-| 15 | `open` | Відкрити файл NVMFS (`RDI` шлях, `RSI` прапорці, `RDX` режим) |
-| 16 | `close` | Закрити дескриптор процесу (`RDI`) |
-| 17 | `read` | Прочитати до `RDX` байтів із дескриптора в буфер користувача |
-| 18 | `write` | Записати до `RDX` байтів із буфера користувача в дескриптор |
-| 19 | `dup` | Дублювати дескриптор зі спільною позицією читання/запису |
-| 20 | `kill` | Надіслати `SIGINT` (2), `SIGKILL` (9) або `SIGTERM` (15) процесу `RDI`; `0` перевіряє доступ |
+| 14 | `mmap` | Создать анонимные страницы по требованию (`RDI` подсказка, `RSI` длина, `RDX` prot, `R10` flags) |
+| 15 | `open` | Открыть файл NVMFS (`RDI` путь, `RSI` флаги, `RDX` режим) |
+| 16 | `close` | Закрыть дескриптор процесса (`RDI`) |
+| 17 | `read` | Прочитать до `RDX` байтов из дескриптора в буфер пользователя |
+| 18 | `write` | Записать до `RDX` байтов из буфера пользователя в дескриптор |
+| 19 | `dup` | Дублировать дескриптор с общей позицией чтения/записи |
+| 20 | `kill` | Послать `SIGINT` (2), `SIGKILL` (9) или `SIGTERM` (15) процессу `RDI`; `0` проверяет доступ |
 
 Native-вход проверяет canonical RIP/RSP и диапазон user-адресов до `SYSRETQ`;
 невалидный контекст завершает задачу, а не загружает его. NMI использует
@@ -419,21 +414,21 @@ Native-вход проверяет canonical RIP/RSP и диапазон user-а
 автоматически при завершении задачи. `ipc_receive` и `sleep_ms` блокируют
 задачу до прихода сообщения или тика PIT соответственно.
 
-Підтримані сигнали мають стандартну дію завершення зі статусом `128 + signal`;
-повторні надсилання одного сигналу згортаються в бітовій масці процесу, а
-`SIGKILL` обробляється першим. Надсилання заблокованій задачі розбуджує її, а
-доставка виконується в безпечних точках планувальника перед поверненням у
-user mode. Ctrl+C надсилає сигнал лише foreground-процесу shell.
+Поддерживаемые сигналы имеют стандартное действие завершения со статусом
+`128 + signal`; повторные отправки одного сигнала сворачиваются в битовой маске
+процесса, а `SIGKILL` обрабатывается первым. Отправка заблокированной задаче
+будит её, а доставка выполняется в безопасных точках планировщика перед
+возвратом в user mode. Ctrl+C посылает сигнал только foreground-процессу shell.
 
-Кожна задача має незалежну таблицю дескрипторів. Дескриптори 0/1/2 — це stdin,
-stdout і stderr; `dup` поділяє той самий open-file description та позицію;
-`spawn` успадковує дескриптори батька; завершення задачі закриває всі її
-дескриптори. Читання stdin блокує лише задачу-читача, поки вона володіє
-фокусом клавіатури; без фокусу або після втрати фокусу під час очікування
-повертається `-EAGAIN`. Для файлів NVMFS підтримуються `O_RDONLY`, `O_WRONLY`,
-`O_RDWR`, `O_CREAT`, `O_EXCL`, `O_TRUNC` та `O_APPEND`.
+Каждая задача имеет независимую таблицу дескрипторов. Дескрипторы 0/1/2 — это
+stdin, stdout и stderr; `dup` разделяет тот же open-file description и позицию;
+`spawn` наследует дескрипторы родителя; завершение задачи закрывает все её
+дескрипторы. Чтение stdin блокирует только задачу-читателя, пока она владеет
+фокусом клавиатуры; без фокуса или после потери фокуса во время ожидания
+возвращается `-EAGAIN`. Для файлов NVMFS поддерживаются `O_RDONLY`, `O_WRONLY`,
+`O_RDWR`, `O_CREAT`, `O_EXCL`, `O_TRUNC` и `O_APPEND`.
 
-`spawn` завантажує ELF64 із плоского імені NVMFS і повертає pid ребёнка. Ядро
+`spawn` загружает ELF64 из плоского имени NVMFS и возвращает pid ребёнка. Ядро
 строит начальный стек System V AMD64 (`argc`, `argv`, `envp` и auxv с
 терминатором `AT_NULL`) перед переходом в Ring 3.
 
@@ -487,3 +482,4 @@ Ring 3; запускай их командами `spawn mem` и `spawn exec` (н
 сообщения об уязвимостях — в [SECURITY.md](SECURITY.md).
 
 [![Architecture diagram of ghostoraner/c.o.n.d.r](https://gitdiagram.com/ghostoraner/c.o.n.d.r/diagram.png)](https://gitdiagram.com/ghostoraner/c.o.n.d.r?utm_source=readme&utm_medium=picture)
+```
