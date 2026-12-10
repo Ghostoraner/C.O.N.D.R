@@ -87,4 +87,12 @@ bool copy_to_user(const AddressSpace& space, vaddr_t destination, const void* so
 bool copy_from_user(const AddressSpace& space, void* destination, vaddr_t source, usize size);
 bool contains(const AddressSpace& space, vaddr_t address, usize size);
 
+// Validates the complete user range before a write/read is attempted. The
+// range must lie inside the address space, must not overflow, and every page
+// must permit the requested access. Demand-paged anonymous pages are
+// materialized with their recorded permissions; PROT_NONE and read-only pages
+// are rejected for writes without being modified.
+bool validate_user_write(const AddressSpace& space, vaddr_t address, usize size);
+bool validate_user_read(const AddressSpace& space, vaddr_t address, usize size);
+
 }

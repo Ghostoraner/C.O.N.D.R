@@ -264,7 +264,11 @@ static void destroy_task(Task* task) {
         Task* child = g_tasks[i];
         if (!child || child == task || child->parent != task->id) continue;
         child->parent = 0;
-        if (child->state == State::zombie && child->resources_released) destroy_task(child);
+        // A zombie is no longer running, so its resources can be released even
+        // if it was retired by a signal rather than by the normal schedule
+        // path. Without this a parent that dies before wait() would leak the
+        // child's stack, descriptor table and task record forever.
+        if (child->state == State::zombie) destroy_task(child);
     }
     for (usize i = 0; i < g_task_capacity; ++i) {
         if (g_tasks[i] == task) {

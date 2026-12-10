@@ -73,6 +73,11 @@ isr_common:
     push r14
     push r15
 
+    ; Kernel C/C++ code must never run with DF set. The user's saved RFLAGS in
+    ; the hardware frame is left untouched, so IRETQ still restores the user's
+    ; own direction flag.
+    cld
+
     mov rdi, rsp
     and rsp, -16
     call isr_dispatch

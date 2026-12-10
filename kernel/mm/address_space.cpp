@@ -404,14 +404,26 @@ bool contains(const AddressSpace& space, vaddr_t address, usize size) {
     return true;
 }
 
+bool validate_user_write(const AddressSpace& space, vaddr_t address, usize size) {
+    if (!size) return address >= space.user_base && address < space.user_limit;
+    // contains() validates the complete range first, including the end-address
+    // overflow check and rejection of kernel or non-user addresses.
+    if (!contains(space, address, size)) return false;
+    AddressSpace& mutable_space = const_cast<AddressSpace&>(space);
+    return resolve_range(mutable_space, address, size, true);
+}
+
+bool validate_user_read(const AddressSpace& space, vaddr_t address, usize size) {
+    if (!size) return address >= space.user_base && address < space.user_limit;
+    if (!contains(space, address, size)) return false;
+    AddressSpace& mutable_space = const_cast<AddressSpace&>(space);
+    return resolve_range(mutable_space, address, size, false);
+}
+
 bool copy_to_user(const AddressSpace& space, vaddr_t destination,
                   const void* source, usize size) {
     if (!source) return size == 0;
-    // contains() validates the complete range first, including the end-address
-    // overflow check and rejection of kernel or non-user addresses.
-    if (!contains(space, destination, size)) return false;
-    AddressSpace& mutable_space = const_cast<AddressSpace&>(space);
-    if (!resolve_range(mutable_space, destination, size, true)) return false;
+    if (!validate_user_write(space, destination, size)) return false;
     const auto* input = static_cast<const u8*>(source);
     while (size) {
         const vaddr_t page_address = destination & ~(static_cast<vaddr_t>(PAGE_SIZE) - 1);
@@ -433,9 +445,7 @@ bool copy_to_user(const AddressSpace& space, vaddr_t destination,
 bool copy_from_user(const AddressSpace& space, void* destination,
                     vaddr_t source, usize size) {
     if (!destination) return size == 0;
-    if (!contains(space, source, size)) return false;
-    AddressSpace& mutable_space = const_cast<AddressSpace&>(space);
-    if (!resolve_range(mutable_space, source, size, false)) return false;
+    if (!validate_user_read(space, source, size)) return false;
     auto* output = static_cast<u8*>(destination);
     while (size) {
         const vaddr_t page_address = source & ~(static_cast<vaddr_t>(PAGE_SIZE) - 1);

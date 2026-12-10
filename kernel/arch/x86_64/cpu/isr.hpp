@@ -17,4 +17,11 @@ u64 nmi_count();
 u64 nmi_ist_count();
 void reset_nmi_test();
 
+// Test-only instrumentation: records whether any C entry path observed DF set.
+// A correct entry (CLD or SYSCALL FMASK) always leaves DF clear for C code.
+void enable_direction_flag_probe(bool enabled);
+void reset_direction_flag_probe();
+u64 direction_flag_violations();
+void isr_entry_probe_check();
+
 }

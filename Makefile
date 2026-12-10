@@ -70,7 +70,13 @@ SIGNAL_ELF := $(BUILD)/user/signal.elf
 SIGNAL_OBJ := $(BUILD)/user/signal.elf.o
 SIG_TARGET_ELF := $(BUILD)/user/sig_target.elf
 SIG_TARGET_OBJ := $(BUILD)/user/sig_target.elf.o
-BASE_OBJ := $(CXX_SRC:%.cpp=$(BUILD)/%.o) $(ASM_SRC:%.asm=$(BUILD)/%.o) $(BUILD)/$(FONT_SRC).o $(USER_OBJ) $(KBD_OBJ) $(ARGS_OBJ) $(MEM_OBJ) $(EXEC_OBJ) $(FDS_OBJ) $(SYSRET_BAD_OBJ) $(REGS_OBJ) $(SIGNAL_OBJ) $(SIG_TARGET_OBJ)
+DF_ELF := $(BUILD)/user/df.elf
+DF_OBJ := $(BUILD)/user/df.elf.o
+INT80_BAD_ELF := $(BUILD)/user/int80_bad.elf
+INT80_BAD_OBJ := $(BUILD)/user/int80_bad.elf.o
+READ_GUARD_ELF := $(BUILD)/user/read_guard.elf
+READ_GUARD_OBJ := $(BUILD)/user/read_guard.elf.o
+BASE_OBJ := $(CXX_SRC:%.cpp=$(BUILD)/%.o) $(ASM_SRC:%.asm=$(BUILD)/%.o) $(BUILD)/$(FONT_SRC).o $(USER_OBJ) $(KBD_OBJ) $(ARGS_OBJ) $(MEM_OBJ) $(EXEC_OBJ) $(FDS_OBJ) $(SYSRET_BAD_OBJ) $(REGS_OBJ) $(SIGNAL_OBJ) $(SIG_TARGET_OBJ) $(DF_OBJ) $(INT80_BAD_OBJ) $(READ_GUARD_OBJ)
 SYMBOL_SRC := $(BUILD)/generated/kernel_symbols.cpp
 SYMBOL_OBJ := $(BUILD)/generated/kernel_symbols.o
 DEPS    := $(CXX_SRC:%.cpp=$(BUILD)/%.d)
@@ -195,6 +201,30 @@ $(SIG_TARGET_OBJ): $(SIG_TARGET_ELF)
 	@mkdir -p $(dir $@)
 	$(LD) -r -b binary -z noexecstack -o $@ $<
 
+$(DF_ELF): $(BUILD)/user/df.o user/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) -o $@ $<
+
+$(DF_OBJ): $(DF_ELF)
+	@mkdir -p $(dir $@)
+	$(LD) -r -b binary -z noexecstack -o $@ $<
+
+$(INT80_BAD_ELF): $(BUILD)/user/int80_bad.o user/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) -o $@ $<
+
+$(INT80_BAD_OBJ): $(INT80_BAD_ELF)
+	@mkdir -p $(dir $@)
+	$(LD) -r -b binary -z noexecstack -o $@ $<
+
+$(READ_GUARD_ELF): $(BUILD)/user/read_guard.o user/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) -o $@ $<
+
+$(READ_GUARD_OBJ): $(READ_GUARD_ELF)
+	@mkdir -p $(dir $@)
+	$(LD) -r -b binary -z noexecstack -o $@ $<
+
 -include $(DEPS)
 
 $(LIMINE_BIN):
@@ -233,7 +263,8 @@ debug: iso
 	./scripts/run-qemu.sh $(ISO) -s -S
 
 abi-check:
-	python3 scripts/check-abi.py
+	$(PYTHON) scripts/check-abi.py
+	$(PYTHON) scripts/test-check-abi.py
 	$(CC) -std=c11 -Wall -Wextra -Werror -Iinclude -x c -fsyntax-only scripts/abi_header_test.c
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -Iinclude -x c++ -fsyntax-only scripts/abi_header_test.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Iinclude -Iuser -x c -fsyntax-only scripts/abi_user_wrapper_test.c

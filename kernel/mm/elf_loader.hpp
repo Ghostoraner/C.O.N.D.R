@@ -26,5 +26,8 @@ const u8* sysret_bad_image(usize& size);
 const u8* regs_image(usize& size);
 const u8* signal_image(usize& size);
 const u8* sig_target_image(usize& size);
+const u8* df_image(usize& size);
+const u8* int80_bad_image(usize& size);
+const u8* read_guard_image(usize& size);
 
 }

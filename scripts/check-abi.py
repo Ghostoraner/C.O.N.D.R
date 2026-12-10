@@ -4,11 +4,14 @@
 Checks:
   * syscall IDs are unique, explicit and match the frozen baseline;
   * reserved IDs are not assigned;
-  * the kernel dispatcher uses the shared header IDs;
+  * the kernel dispatcher contains a real branch for every implemented ID;
+  * dispatcher names only come from active code (comments are ignored);
   * docs/USER_MODE.md documents every implemented ID with the same number;
   * include/condr/syscall.inc (NASM mirror) matches the shared header.
 
 Run with --write to regenerate the NASM mirror from include/condr/syscall.h.
+The --root option is used by the regression tests to validate mutated copies
+of the project without touching the working tree.
 """
 
 from __future__ import annotations
@@ -18,11 +21,7 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-HEADER = ROOT / "include" / "condr" / "syscall.h"
-NASM_INC = ROOT / "include" / "condr" / "syscall.inc"
-DOC = ROOT / "docs" / "USER_MODE.md"
-DISPATCH = ROOT / "kernel" / "arch" / "x86_64" / "cpu" / "syscall.cpp"
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Frozen IDs. Existing programs depend on these exact numbers.
 BASELINE = {
@@ -48,14 +47,30 @@ BASELINE = {
     "SYS_KILL": 20,
 }
 
+META_NAMES = {
+    "SYS_INVALID_ID",
+    "SYS_ID_FIRST",
+    "SYS_ID_LAST_ASSIGNED",
+    "SYS_ID_RESERVED_FIRST",
+    "SYS_ID_RESERVED_LAST",
+}
+
 DEFINE_RE = re.compile(r"^\s*#define\s+([A-Z][A-Z0-9_]*)\s+(.+?)\s*$")
 NUMERIC_RE = re.compile(r"^[0-9A-Za-z_()<>\s+\-*/|&~]+$")
+# Matches the actual dispatch comparisons, not identifiers in comments.
+BRANCH_RE = re.compile(
+    r"\brax\s*==\s*(SYS_[A-Z0-9_]+)|\bcase\s+(SYS_[A-Z0-9_]+)\s*:"
+)
+
+
+def strip_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
+    text = re.sub(r"//[^\n]*", " ", text)
+    return text
 
 
 def load_defines(path: Path) -> dict[str, int]:
-    text = path.read_text(encoding="utf-8")
-    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
-    text = re.sub(r"//[^\n]*", " ", text)
+    text = strip_comments(path.read_text(encoding="utf-8"))
     text = text.replace("\\\n", " ")
 
     values: dict[str, int] = {}
@@ -81,10 +96,11 @@ def load_defines(path: Path) -> dict[str, int]:
 
 
 def syscall_ids(values: dict[str, int]) -> dict[str, int]:
-    return {name: value for name, value in values.items() if name.startswith("SYS_")
-            and name not in {"SYS_INVALID_ID", "SYS_ID_FIRST",
-                             "SYS_ID_LAST_ASSIGNED", "SYS_ID_RESERVED_FIRST",
-                             "SYS_ID_RESERVED_LAST"}}
+    return {
+        name: value
+        for name, value in values.items()
+        if name.startswith("SYS_") and name not in META_NAMES
+    }
 
 
 def render_nasm(values: dict[str, int]) -> str:
@@ -100,26 +116,56 @@ def render_nasm(values: dict[str, int]) -> str:
     return "\n".join(lines)
 
 
-def check_dispatcher(values: dict[str, int], errors: list[str]) -> None:
-    text = DISPATCH.read_text(encoding="utf-8")
+def dispatcher_branches(text: str) -> list[tuple[str, int]]:
+    stripped = strip_comments(text)
+    branches: list[tuple[str, int]] = []
+    for match in BRANCH_RE.finditer(stripped):
+        name = match.group(1) or match.group(2)
+        if not name:
+            continue
+        line_start = stripped.rfind("\n", 0, match.start()) + 1
+        indent = len(stripped[line_start:match.start()]) - len(
+            stripped[line_start:match.start()].lstrip())
+        branches.append((name, indent))
+    return branches
+
+
+def check_dispatcher(path: Path, values: dict[str, int], errors: list[str]) -> None:
+    text = strip_comments(path.read_text(encoding="utf-8"))
     if re.search(r"(?:constexpr|#define)\s+[^;\n]*\bSYS_", text):
         errors.append("syscall.cpp defines syscall IDs locally; include the shared header")
-    used = set(re.findall(r"\bSYS_[A-Z0-9_]+\b", text))
-    used.discard("SYS_INVALID_ID")
-    used.discard("SYS_ID_FIRST")
-    used.discard("SYS_ID_LAST_ASSIGNED")
-    used.discard("SYS_ID_RESERVED_FIRST")
-    used.discard("SYS_ID_RESERVED_LAST")
-    missing = sorted(name for name in BASELINE if name not in used)
+
+    if re.search(r"\brax\s*==\s*\d", text):
+        errors.append("dispatcher compares raw syscall numbers instead of SYS_* IDs")
+
+    branches = dispatcher_branches(text)
+    seen: set[tuple[str, int]] = set()
+    duplicates: set[str] = set()
+    for name, indent in branches:
+        # A syscall may have a nested follow-up comparison at deeper
+        # indentation; only two branches at the same dispatch level are a
+        # duplicate. The negative test appends a same-indent comparison.
+        key = (name, indent)
+        if key in seen:
+            duplicates.add(name)
+        seen.add(key)
+
+    names = {name for name, _ in branches}
+    if duplicates:
+        errors.append(
+            "dispatcher contains duplicate branches for: " + ", ".join(sorted(duplicates)))
+
+    expected = set(syscall_ids(values))
+    missing = sorted(expected - names)
     if missing:
-        errors.append("dispatcher does not reference IDs: " + ", ".join(missing))
-    unknown = sorted(name for name in used if name not in values)
+        errors.append("dispatcher has no branch for IDs: " + ", ".join(missing))
+    unknown = sorted(names - expected)
     if unknown:
         errors.append("dispatcher uses undefined IDs: " + ", ".join(unknown))
 
 
-def check_docs(values: dict[str, int], errors: list[str]) -> None:
-    text = DOC.read_text(encoding="utf-8")
+def check_docs(path: Path, values: dict[str, int], errors: list[str]) -> None:
+    text = path.read_text(encoding="utf-8")
     documented: dict[str, int] = {}
     row_re = re.compile(r"^\|\s*`?(SYS_[A-Z0-9_]+)`?\s*\|\s*(\d+)\s*\|", re.MULTILINE)
     for name, raw in row_re.findall(text):
@@ -138,12 +184,23 @@ def check_docs(values: dict[str, int], errors: list[str]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, default=REPO_ROOT,
+                        help="project root to validate (defaults to this repository)")
     parser.add_argument("--write", action="store_true",
                         help="regenerate include/condr/syscall.inc")
     args = parser.parse_args()
 
+    root = args.root.resolve()
+    header = root / "include" / "condr" / "syscall.h"
+    nasm_inc = root / "include" / "condr" / "syscall.inc"
+    doc = root / "docs" / "USER_MODE.md"
+    dispatch = root / "kernel" / "arch" / "x86_64" / "cpu" / "syscall.cpp"
+
     errors: list[str] = []
-    values = load_defines(HEADER)
+    if not header.is_file():
+        print(f"ABI CHECK FAILED: missing header {header}", file=sys.stderr)
+        return 1
+    values = load_defines(header)
     ids = syscall_ids(values)
 
     if not ids:
@@ -153,13 +210,22 @@ def main() -> int:
                  "SYSCALL_ABI_VERSION"):
         if name not in values:
             errors.append(f"missing ABI version definition {name}")
+    if values.get("SYSCALL_ABI_VERSION_MAJOR") != 1:
+        errors.append("SYSCALL_ABI_VERSION_MAJOR changed from 1")
+    if values.get("SYSCALL_ABI_VERSION_MINOR") != 0:
+        errors.append("SYSCALL_ABI_VERSION_MINOR changed from 0")
+    if values.get("SYS_INVALID_ID") != 0:
+        errors.append("SYS_INVALID_ID must remain 0")
+    if values.get("SYS_ID_FIRST") != 1:
+        errors.append("SYS_ID_FIRST must remain 1")
 
     seen: dict[int, str] = {}
     for name, value in ids.items():
         if value in seen:
             errors.append(f"duplicate syscall ID {value}: {seen[value]} and {name}")
         seen[value] = name
-        if not (values.get("SYS_ID_FIRST", 1) <= value <= values.get("SYS_ID_LAST_ASSIGNED", 20)):
+        if not (values.get("SYS_ID_FIRST", 1)
+                <= value <= values.get("SYS_ID_LAST_ASSIGNED", 20)):
             errors.append(f"{name}={value} is outside the implemented ID range")
 
     for name, expected in BASELINE.items():
@@ -174,28 +240,30 @@ def main() -> int:
 
     reserved_first = values.get("SYS_ID_RESERVED_FIRST", 21)
     reserved_last = values.get("SYS_ID_RESERVED_LAST", 63)
+    if values.get("SYS_ID_LAST_ASSIGNED", 20) >= reserved_first:
+        errors.append("assigned and reserved syscall ID ranges overlap")
     for name, value in ids.items():
         if reserved_first <= value <= reserved_last:
             errors.append(f"{name}={value} reuses a reserved ID")
 
-    if DISPATCH.is_file():
-        check_dispatcher(values, errors)
+    if dispatch.is_file():
+        check_dispatcher(dispatch, values, errors)
     else:
-        errors.append(f"missing dispatcher {DISPATCH}")
+        errors.append(f"missing dispatcher {dispatch}")
 
-    if DOC.is_file():
-        check_docs(values, errors)
+    if doc.is_file():
+        check_docs(doc, values, errors)
     else:
-        errors.append(f"missing documentation {DOC}")
+        errors.append(f"missing documentation {doc}")
 
     rendered = render_nasm(values)
     if args.write:
-        NASM_INC.parent.mkdir(parents=True, exist_ok=True)
-        NASM_INC.write_text(rendered, encoding="utf-8")
-        print(f"wrote {NASM_INC.relative_to(ROOT)}")
-    elif not NASM_INC.is_file():
-        errors.append(f"missing {NASM_INC}; run scripts/check-abi.py --write")
-    elif NASM_INC.read_text(encoding="utf-8") != rendered:
+        nasm_inc.parent.mkdir(parents=True, exist_ok=True)
+        nasm_inc.write_text(rendered, encoding="utf-8")
+        print(f"wrote {nasm_inc.relative_to(root)}")
+    elif not nasm_inc.is_file():
+        errors.append(f"missing {nasm_inc}; run scripts/check-abi.py --write")
+    elif nasm_inc.read_text(encoding="utf-8") != rendered:
         errors.append(
             "include/condr/syscall.inc is stale; run scripts/check-abi.py --write")
 

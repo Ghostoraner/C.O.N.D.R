@@ -972,6 +972,7 @@ static bool fd_stdin_semantics(usize) {
 static bool syscall_return_context(usize) {
     using nord::arch::Registers;
     namespace gdt = nord::arch::gdt;
+    using nord::arch::syscall::sanitize_user_rflags;
     using nord::arch::syscall::syscall_return_check;
     using nord::arch::syscall::user_return_context_valid;
 
@@ -1006,6 +1007,17 @@ static bool syscall_return_context(usize) {
     frame.cs = gdt::USER_CODE;
     frame.ss = gdt::KERNEL_DATA;
     ok = ok && !user_return_context_valid(space, frame);
+
+    Registers flags{};
+    flags.rflags = 0x0000000000070FD7ULL
+        | (1ULL << 12) | (1ULL << 13) | (1ULL << 14)
+        | (1ULL << 16) | (1ULL << 17) | (1ULL << 18);
+    sanitize_user_rflags(flags);
+    constexpr u64 DANGEROUS = (1ULL << 12) | (1ULL << 13) | (1ULL << 14)
+        | (1ULL << 16) | (1ULL << 17) | (1ULL << 18);
+    ok = ok && (flags.rflags & 0x400) != 0;
+    ok = ok && (flags.rflags & 0x2) != 0;
+    ok = ok && (flags.rflags & DANGEROUS) == 0;
 
     Registers kernel{};
     ok = ok && syscall_return_check(nullptr) == 0;
@@ -1122,6 +1134,50 @@ static bool address_space_copy_invalid(usize) {
     }
 
     mm::address_space::destroy(space);
+    return true;
+}
+
+// validate_user_* must accept only fully reachable ranges and must not weaken
+// permissions while materializing demand pages.
+static bool address_space_user_validation(usize) {
+    using namespace nord::mm::address_space;
+
+    AddressSpace space;
+    if (!create(space)) return false;
+    auto fail = [&]() {
+        destroy(space);
+        return false;
+    };
+
+    vaddr_t writable = 0;
+    if (!mmap(space, 0, PAGE_SIZE, 3, 0x22, writable)) return fail();
+    if (!validate_user_write(space, writable, PAGE_SIZE)) return fail();
+    if (!validate_user_read(space, writable, PAGE_SIZE)) return fail();
+
+    vaddr_t read_only = 0;
+    if (!mmap(space, 0, PAGE_SIZE, 1, 0x22, read_only)) return fail();
+    if (validate_user_write(space, read_only, PAGE_SIZE)) return fail();
+    if (!validate_user_read(space, read_only, PAGE_SIZE)) return fail();
+
+    vaddr_t none = 0;
+    if (!mmap(space, 0, PAGE_SIZE, 0, 0x22, none)) return fail();
+    if (validate_user_write(space, none, 1)) return fail();
+    if (validate_user_read(space, none, 1)) return fail();
+
+    if (validate_user_write(space, space.user_base, 1)) return fail();
+    if (validate_user_read(space, space.user_limit - 4, 8)) return fail();
+    if (validate_user_write(space, ~static_cast<vaddr_t>(0) - 3, 8)) return fail();
+
+    // A range that is writable up to the end of its mapping, then continues
+    // into a read-only mapping, is rejected as a whole.
+    vaddr_t first = 0;
+    vaddr_t second = 0;
+    if (!mmap(space, 0, PAGE_SIZE, 3, 0x22, first)) return fail();
+    if (!mmap(space, 0, PAGE_SIZE, 1, 0x22, second)) return fail();
+    if (second != first + PAGE_SIZE) return fail();
+    if (validate_user_write(space, first + PAGE_SIZE - 4, 8)) return fail();
+
+    destroy(space);
     return true;
 }
 
@@ -1835,6 +1891,79 @@ static bool process_spawn_regs(usize) {
         && status == 0;
 }
 
+// The df program sets DF, enters through int 0x80 and native SYSCALL (the
+// latter blocks in sleep_ms so a timer IRQ is also delivered), and verifies
+// both that user DF survives and that the kernel entry probe saw no violation.
+static bool process_spawn_df(usize) {
+    using nord::arch::scheduler::current_id;
+    using nord::arch::scheduler::wait;
+
+    if (current_id() == 0) return true;
+    process::install_builtins();
+    nord::arch::reset_direction_flag_probe();
+    nord::arch::enable_direction_flag_probe(true);
+
+    const char* argv[] = {"df", nullptr};
+    const char* envp[] = {nullptr};
+    u32 pid = 0;
+    i32 status = -1;
+    u32 child = 0;
+    const bool ok = process::spawn("df", argv, envp, pid) && pid
+        && wait(static_cast<i32>(pid), status, child) && child == pid
+        && status == 0 && nord::arch::direction_flag_violations() == 0;
+
+    nord::arch::enable_direction_flag_probe(false);
+    nord::arch::reset_direction_flag_probe();
+    return ok;
+}
+
+// A non-canonical user RSP saved by int 0x80 must be rejected by the legacy
+// dispatcher itself, not by a subsequent #GP while returning to Ring 3.
+static bool process_spawn_int80_bad(usize) {
+    using nord::arch::scheduler::current_id;
+    using nord::arch::scheduler::wait;
+
+    if (current_id() == 0) return true;
+    process::install_builtins();
+
+    const char* argv[] = {"int80-bad", nullptr};
+    const char* envp[] = {nullptr};
+    u32 pid = 0;
+    i32 status = -1;
+    u32 child = 0;
+    return process::spawn("int80-bad", argv, envp, pid) && pid
+        && wait(static_cast<i32>(pid), status, child) && child == pid
+        && status == 128 + 13;
+}
+
+// SYS_READ and IPC receive must validate writable user memory before touching
+// file offsets, console input, or the message queue.
+static bool process_spawn_read_guard(usize) {
+    using nord::arch::scheduler::current_id;
+    using nord::arch::scheduler::wait;
+
+    if (current_id() == 0) return true;
+    process::install_builtins();
+    erase_file_by_name("read_guard");
+
+    const char* argv[] = {"read-guard", nullptr};
+    const char* envp[] = {nullptr};
+    u32 pid = 0;
+    i32 status = -1;
+    u32 child = 0;
+    bool ok = process::spawn("read-guard", argv, envp, pid) && pid
+        && wait(static_cast<i32>(pid), status, child) && child == pid
+        && status == 0;
+
+    nvmfs::NodeInfo data{};
+    if (!nvmfs::find_name("read_guard", nvmfs::NodeType::file, data)
+        || data.stream_size != 8
+        || memcmp(data.stream, "ABCDEFGH", 8) != 0) ok = false;
+
+    erase_file_by_name("read_guard");
+    return ok;
+}
+
 
 namespace {
 
@@ -1918,7 +2047,67 @@ bool spawn_sleeper(const char* name, u32& id) {
     return g_signal_child_ready != 0;
 }
 
+void orphan_sleep_forever() {
+    for (;;) nord::arch::scheduler::sleep_ms(1000);
+}
+
+// The parent kills its sleeping child, waits until the child is a zombie that
+// has not yet released resources, and exits without wait(). destroy_task() must
+// reclaim that zombie instead of leaving it reparented and leaked.
+void orphan_parent() {
+    using nord::arch::scheduler::create;
+    using nord::arch::scheduler::current_id;
+    using nord::arch::scheduler::exit_current;
+    using nord::arch::scheduler::yield;
+
+    const u32 self = current_id();
+    u32 child = 0;
+    if (!create("orphan-child", &orphan_sleep_forever, child)) exit_current(1);
+
+    State state{};
+    for (u64 spin = 0; spin < 400000; ++spin) {
+        if (task_state(child, state) && state == State::blocked) break;
+        yield();
+    }
+    if (!task_state(child, state) || state != State::blocked) exit_current(2);
+
+    if (sigtest::send(self, child, sigtest::SIGKILL) != 0) exit_current(3);
+    for (u64 spin = 0; spin < 400000; ++spin) {
+        if (task_state(child, state) && state == State::zombie) break;
+        yield();
+    }
+    if (!task_state(child, state) || state != State::zombie) exit_current(4);
+
+    // No wait(): the zombie is still owned by this parent.
+    exit_current(0);
+}
+
 } // namespace
+
+// A parent that exits with an uncollected zombie child must not leak the
+// child's task record, kernel stack, descriptor table or address space.
+static bool scheduler_orphan_zombie_reclaim(usize) {
+    using nord::arch::scheduler::count;
+    using nord::arch::scheduler::create;
+    using nord::arch::scheduler::current_id;
+    using nord::arch::scheduler::wait;
+
+    if (current_id() == 0) return true;
+    const u64 pmm_before = mm::pmm::used_bytes();
+    const usize tasks_before = count();
+    const usize fds_before = nord::fs::fd::open_file_count();
+
+    u32 parent = 0;
+    if (!create("orphan-parent", &orphan_parent, parent)) return false;
+    i32 status = -1;
+    u32 child = 0;
+    if (!wait(static_cast<i32>(parent), status, child)
+        || child != parent || status != 0) return false;
+
+    return mm::pmm::used_bytes() == pmm_before
+        && count() == tasks_before
+        && nord::fs::fd::open_file_count() == fds_before;
+}
 
 // Argument validation, signal 0 existence checks, invalid numbers and missing
 // PIDs all take the same path as the user-space kill syscall.
@@ -2179,6 +2368,30 @@ static bool syscall_nmi_entry(usize) {
     return ok;
 }
 
+// The entry-probe counter itself must observe DF only while enabled. The user
+// df program exercises the real entry stubs; this checks the test harness.
+static bool isr_direction_flag_probe(usize) {
+    nord::arch::reset_direction_flag_probe();
+    nord::arch::enable_direction_flag_probe(true);
+    asm volatile("std" ::: "cc", "memory");
+    nord::arch::isr_entry_probe_check();
+    asm volatile("cld" ::: "cc", "memory");
+    bool ok = nord::arch::direction_flag_violations() == 1;
+
+    asm volatile("std" ::: "cc", "memory");
+    nord::arch::isr_entry_probe_check();
+    asm volatile("cld" ::: "cc", "memory");
+    ok = ok && nord::arch::direction_flag_violations() == 2;
+
+    nord::arch::enable_direction_flag_probe(false);
+    asm volatile("std" ::: "cc", "memory");
+    nord::arch::isr_entry_probe_check();
+    asm volatile("cld" ::: "cc", "memory");
+    ok = ok && nord::arch::direction_flag_violations() == 2;
+    nord::arch::reset_direction_flag_probe();
+    return ok;
+}
+
 } // namespace
 
 namespace {
@@ -2221,7 +2434,11 @@ static bool register_once = []() -> bool {
     TestSuite::register_test("process_spawn_fds", 1, &process_spawn_fds);
     TestSuite::register_test("process_spawn_sysret_bad_rsp", 1, &process_spawn_sysret_bad_rsp);
     TestSuite::register_test("process_spawn_regs", 1, &process_spawn_regs);
+    TestSuite::register_test("process_spawn_df", 1, &process_spawn_df);
+    TestSuite::register_test("process_spawn_int80_bad", 1, &process_spawn_int80_bad);
+    TestSuite::register_test("process_spawn_read_guard", 1, &process_spawn_read_guard);
     TestSuite::register_test("process_spawn_signal", 1, &process_spawn_signal);
+    TestSuite::register_test("scheduler_orphan_zombie_reclaim", 1, &scheduler_orphan_zombie_reclaim);
     TestSuite::register_test("signals_kill_validation", 1, &signals_kill_validation);
     TestSuite::register_test("signals_default_actions", 1, &signals_default_actions);
     TestSuite::register_test("signals_wake_blocked_sleep", 1, &signals_wake_blocked_sleep);
@@ -2231,6 +2448,7 @@ static bool register_once = []() -> bool {
     TestSuite::register_test("signals_zombie_repeat", 1, &signals_zombie_repeat);
     TestSuite::register_test("signals_foreground_target", 1, &signals_foreground_target);
     TestSuite::register_test("syscall_nmi_entry", 1, &syscall_nmi_entry);
+    TestSuite::register_test("isr_direction_flag_probe", 1, &isr_direction_flag_probe);
     TestSuite::register_test("fd_stdin_semantics", 1, &fd_stdin_semantics);
     TestSuite::register_test("syscall_return_context", 1, &syscall_return_context);
     TestSuite::register_test("syscall_abi_version_and_ids", 1, &syscall_abi_version_and_ids);
@@ -2253,6 +2471,7 @@ static bool register_once = []() -> bool {
     TestSuite::register_test("keyboard_focus_rules", 3, &keyboard_focus_rules);
     TestSuite::register_test("keyboard_read_char_blocking", 2, &keyboard_read_char_blocking);
     TestSuite::register_test("address_space_copy_invalid", 3, &address_space_copy_invalid);
+    TestSuite::register_test("address_space_user_validation", 2, &address_space_user_validation);
     TestSuite::register_test("address_space_user_memory", 2, &address_space_user_memory);
     TestSuite::register_test("address_space_brk_semantics", 2, &address_space_brk_semantics);
     TestSuite::register_test("address_space_mmap_protections", 2, &address_space_mmap_protections);

@@ -94,7 +94,7 @@ and `kernel/arch/x86_64/cpu/syscall.cpp`.
 | `R11` | Clobbered by `SYSCALL`; holds user RFLAGS on entry; restored on return |
 | `RBX`, `RBP`, `R12`-`R15` | Preserved by the kernel |
 | `RSP` | User stack pointer, saved and restored by the kernel |
-| `RFLAGS` | Restored on return; `IF`, `TF`, `DF`, `NT` and `AC` are cleared on entry |
+| `RFLAGS` | Saved on entry and sanitized on return; the kernel enters C/C++ with `DF` clear and preserves the user's `DF` in the saved frame |
 
 `R8` and `R9` are part of the reserved calling convention for future syscalls.
 No current syscall reads them.
@@ -106,6 +106,9 @@ At boot the kernel verifies CPUID support for `SYSCALL`/`SYSRET`, sets
 MSR. The entry stub switches from the user stack to the current task's kernel
 stack, builds the same register frame used by the interrupt path, and calls the
 shared dispatcher. User `RIP` and `RFLAGS` are recovered from `RCX` and `R11`.
+`FMASK` clears `DF` on entry, and the stub also executes `CLD` so every C/C++
+entry has the same direction-flag invariant; the saved user `RFLAGS` is not
+modified, so the user's `DF` is restored on return.
 
 `SYSCALL` does not switch stacks. The stub therefore saves the user `RSP` into
 the per-CPU area before loading the kernel stack. NMI is not masked by `FMASK`,
@@ -129,9 +132,16 @@ frame retires the task instead of loading it. Otherwise the kernel falls back to
 The legacy path is still enabled (`arch::idt::allow_user(0x80)`) and uses an
 interrupt gate. The CPU switches to the TSS kernel stack; the stub pushes the
 same register frame as the native path and calls the shared dispatcher. The
-instruction clobbers `RAX` with the result, but the kernel preserves every other
-general-purpose register. The historical behavior, including syscall 1 writing
-a buffer directly to the console, is unchanged.
+common ISR stub executes `CLD` before C/C++ dispatch; the saved user `RFLAGS`
+(and therefore the user's `DF`) is restored by `IRETQ`.
+
+Ring 3 frames entering through `int 0x80` receive the same pre-dispatch
+validation as native `SYSCALL`: the user selectors, canonical `RIP`/`RSP`, and
+address-space membership are checked before the dispatcher runs. An invalid
+frame retires the task with status `128 + 13` instead of faulting while
+returning to Ring 3. The instruction clobbers `RAX` with the result, but the
+kernel preserves every other general-purpose register. The historical behavior,
+including syscall 1 writing a buffer directly to the console, is unchanged.
 
 ### Stack and transition rules
 
@@ -235,10 +245,12 @@ handle or a failed send returns `-EAGAIN`.
 
 Receives one message from a connected handle. `RDI` is the handle, `RSI` the
 user output buffer and `RDX` the capacity. The capacity must be at least 64;
-otherwise the call returns `-EMSGSIZE` (`-90`). The call blocks until a message
-is available. An invalid handle returns `-EAGAIN`. An invalid output pointer
-returns `-1`. On success the result is the message length and the payload has
-been copied to user space.
+otherwise the call returns `-EMSGSIZE` (`-90`). The complete 64-byte output
+range is validated for write access before the call can block or dequeue a
+message; an invalid output pointer returns `-1` and leaves the message queued.
+The call blocks until a message is available. An invalid handle returns
+`-EAGAIN`. On success the result is the message length and the payload has been
+copied to user space.
 
 ### `SYS_READ_CHAR` (8)
 
@@ -342,13 +354,16 @@ it.
 ### `SYS_READ` (17)
 
 Reads from descriptor `RDI` into the user buffer at `RSI` for `RDX` bytes. The
-count is clamped to 4096. The entire destination range is validated before a
-blocking stdin read, so an invalid pointer returns `-EFAULT` immediately instead
-of parking the task. Files support partial reads and return `0` at EOF. A
-descriptor opened write-only returns `-EBADF`; an invalid descriptor returns
-`-EBADF`; an invalid buffer returns `-EFAULT`; storage failures return `-EIO`.
-Reading descriptor 0 blocks for keyboard input when the caller holds focus and
-returns `-EAGAIN` when focus is missing at entry or lost while blocked.
+count is clamped to 4096. The entire destination range is validated for write
+access before any file offset advances, any data is consumed, or a blocking
+stdin read parks the task. A read-only or `PROT_NONE` page, an unmapped address,
+a kernel address, or a range that overflows the user address space returns
+`-EFAULT` immediately and leaves the file offset and console input untouched.
+Files support partial reads and return `0` at EOF. A descriptor opened
+write-only returns `-EBADF`; an invalid descriptor returns `-EBADF`; storage
+failures return `-EIO`. Reading descriptor 0 blocks for keyboard input when the
+caller holds focus and returns `-EAGAIN` when focus is missing at entry or lost
+while blocked.
 
 ### `SYS_FD_WRITE` (18)
 
@@ -407,8 +422,10 @@ be a major ABI change.
 
 - User pointers are validated against the current address space before the
   kernel dereferences them. `copy_from_user` and `copy_to_user` validate every
-  page, resolve demand-zero pages through the same fault path, enforce write
-  access for output buffers and reject kernel or unmapped addresses.
+  page, resolve demand-zero pages with their recorded permissions, enforce
+  write access for output buffers and reject kernel, unmapped, read-only or
+  `PROT_NONE` destinations. `SYS_READ` and `SYS_IPC_RECEIVE` use the same
+  whole-range write validation before consuming input or dequeuing a message.
 - A bad user pointer returns an error instead of faulting the kernel. A real
   Ring 3 fault outside a recorded anonymous range terminates the task with
   status `128 + vector` (for example `128 + 14` for a protection fault).
@@ -429,8 +446,9 @@ A task moves through `ready`, `running`, `blocked` and `zombie` states. `exit`
 records the status and leaves a zombie record so the parent can collect it.
 `wait` blocks until a matching child becomes a zombie, copies its exit status to
 the user buffer, then reclaims the child's PML4, user pages, kernel stack and
-task record. Tasks whose parent is gone are reclaimed automatically at the next
-scheduling round.
+task record. When a parent exits, its children are reparented to init; zombie
+children are reclaimed immediately even if they were retired by a signal and
+never collected with `wait`.
 
 Blocking syscalls park the caller instead of spinning. `ipc_receive` registers
 the task on the endpoint queue and is woken by a matching `ipc_send`;
@@ -593,8 +611,12 @@ int send_term(int pid) {
 The shared ABI is validated automatically:
 
 - `scripts/check-abi.py` checks ABI version constants, syscall-ID uniqueness,
-  the frozen baseline IDs, the reserved range, dispatcher references,
-  documentation IDs and the generated NASM mirror.
+  the frozen baseline IDs, the reserved range, real dispatcher branches (after
+  stripping comments), duplicate or raw-number dispatch, documentation IDs and
+  the generated NASM mirror.
+- `scripts/test-check-abi.py` mutates temporary copies of the header, NASM
+  mirror, documentation and dispatcher to prove the checker rejects missing
+  branches, duplicate IDs, comment-only names, stale mirrors and wrong doc IDs.
 - `scripts/abi_header_test.c` compiles `<condr/syscall.h>` as C11 and C++17 with
   compile-time assertions for the version, IDs, flags, signals and errno values.
 - `scripts/abi_user_wrapper_test.c` compiles the public `user/condr.h` wrappers.

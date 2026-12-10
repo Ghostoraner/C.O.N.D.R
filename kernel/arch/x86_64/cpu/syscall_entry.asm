@@ -77,6 +77,11 @@ syscall_entry:
     push r14
     push r15
 
+    ; FMASK already clears DF for SYSCALL, but clear it here as well so every
+    ; entry path has the same invariant before entering C/C++ code. The saved
+    ; user RFLAGS in the frame (from R11) is not modified.
+    cld
+
     mov rdi, rsp
     call syscall_entry_dispatch
     mov rbx, rax

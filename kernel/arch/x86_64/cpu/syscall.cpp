@@ -1,5 +1,6 @@
 #include <arch/x86_64/cpu/syscall.hpp>
 #include <arch/x86_64/cpu/gdt.hpp>
+#include <arch/x86_64/cpu/isr.hpp>
 #include <arch/x86_64/cpu/scheduler.hpp>
 #include <arch/x86_64/io.hpp>
 #include <condr/syscall.h>
@@ -77,9 +78,11 @@ static i64 fd_read_user(Registers* registers, mm::address_space::AddressSpace* s
     const i32 descriptor = static_cast<i32>(registers->rdi);
     usize count = registers->rdx;
     if (count > MAX_FD_IO) count = MAX_FD_IO;
-    // Validate the whole destination before a blocking stdin read so a bad
-    // pointer fails immediately instead of parking the task.
-    if (count && !mm::address_space::contains(*space, registers->rsi, count))
+    // Validate the whole destination, including write permission, before
+    // reading. A bad buffer must fail without consuming data or advancing a
+    // file offset, and before a blocking stdin read parks the task.
+    if (count && !mm::address_space::validate_user_write(
+            *space, registers->rsi, count))
         return err::make(err::EFAULT);
     char buffer[MAX_FD_IO];
     const i64 result = fs::fd::read(table, descriptor, buffer, count);
@@ -356,8 +359,15 @@ void dispatch(Registers* registers) {
         return;
     }
     if (registers->rax == SYS_IPC_RECEIVE) {
-        if (!space || registers->rdx < 64) {
+        if (!space || registers->rdx < CONDR_MAX_IPC_BYTES) {
             registers->rax = static_cast<u64>(err::make(err::EMSGSIZE));
+            return;
+        }
+        // Validate the whole output range before dequeuing. A later copy
+        // failure would otherwise lose the message and violate the ABI.
+        if (!mm::address_space::validate_user_write(
+                *space, registers->rsi, CONDR_MAX_IPC_BYTES)) {
+            registers->rax = static_cast<u64>(CONDR_SYSCALL_FAILURE);
             return;
         }
         ipc::Message message{};
@@ -452,6 +462,7 @@ bool init() {
 bool enabled() { return g_syscall_enabled; }
 
 extern "C" Registers* syscall_entry_dispatch(Registers* registers) {
+    isr_entry_probe_check();
     auto* space = scheduler::current_address_space();
     if (space && !user_return_context_valid(*space, *registers)) {
         scheduler::mark_current_exited(128 + 13);
@@ -475,6 +486,14 @@ bool user_return_context_valid(const mm::address_space::AddressSpace& space,
     return true;
 }
 
+void sanitize_user_rflags(Registers& frame) {
+    // Never return to Ring 3 with IOPL, NT, VM, RF or AC set. The reserved
+    // bit 1 must stay set for architectural RFLAGS compatibility. DF is part
+    // of the mask so a user that set it keeps it across every entry path.
+    constexpr u64 USER_FLAG_MASK = 0x0000000000000FD7ULL;
+    frame.rflags = (frame.rflags & USER_FLAG_MASK) | 0x2;
+}
+
 extern "C" u64 syscall_return_check(Registers* frame) {
     if (!frame) return 0;
     auto* space = scheduler::current_address_space();
@@ -487,10 +506,7 @@ extern "C" u64 syscall_return_check(Registers* frame) {
         asm volatile("mov %0, %%rdx" :: "r"(next) : "rdx");
         return 2;
     }
-    // Never return to Ring 3 with IOPL, NT, VM, RF or AC set. The reserved
-    // bit 1 must stay set for architectural RFLAGS compatibility.
-    constexpr u64 USER_FLAG_MASK = 0x0000000000000FD7ULL;
-    frame->rflags = (frame->rflags & USER_FLAG_MASK) | 0x2;
+    sanitize_user_rflags(*frame);
     return 1;
 }
 

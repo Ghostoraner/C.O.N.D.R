@@ -110,6 +110,12 @@ void install_builtins() {
     install_builtin("signal", image, size);
     image = mm::elf_loader::sig_target_image(size);
     install_builtin("sig-target", image, size);
+    image = mm::elf_loader::df_image(size);
+    install_builtin("df", image, size);
+    image = mm::elf_loader::int80_bad_image(size);
+    install_builtin("int80-bad", image, size);
+    image = mm::elf_loader::read_guard_image(size);
+    install_builtin("read-guard", image, size);
 }
 
 }
