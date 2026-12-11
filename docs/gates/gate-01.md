@@ -21,7 +21,7 @@
 
 ## Attached Screenshots & Evidence
 
-- **Screenshot 1:**
+- **Screenshot 1:**mak
   - Shows `NVMFS check: 6 passed` and `IPC check: 17 passed`.
   - Shows `test` execution through `keyboard_full_queue_drops` (`[keyboard] dropped event: ring buffer full (1..6 dropped)`).
   - ![Gate 1 Screenshot 1](../assets/gate1(1).png)

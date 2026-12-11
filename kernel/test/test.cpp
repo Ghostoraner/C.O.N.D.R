@@ -164,12 +164,15 @@ static bool nvmfs_snapshot_corruption(usize) {
     if (!nvmfs::create(nvmfs::NodeType::file, probe_name, 0, id, error)) return false;
     bool ok = nvmfs::write(id, probe_data, sizeof(probe_data) - 1, false, error);
 
-    constexpr usize CAPACITY = 64 * 1024;
-    auto* snapshot = static_cast<u8*>(mm::heap::kmalloc(CAPACITY));
-    auto* copy = static_cast<u8*>(mm::heap::kmalloc(CAPACITY));
+    usize capacity = 0;
+    if (!nvmfs::snapshot_size(capacity)) ok = false;
+    auto* snapshot = ok ? static_cast<u8*>(mm::heap::kmalloc(capacity)) : nullptr;
+    auto* copy = ok ? static_cast<u8*>(mm::heap::kmalloc(capacity)) : nullptr;
     usize size = 0;
-    if (!snapshot || !copy || !nvmfs::serialize(snapshot, CAPACITY, size)
+    if (!snapshot || !copy || !nvmfs::serialize(snapshot, capacity, size)
         || size < 32) ok = false;
+
+    if (ok && !nvmfs::deserialize(snapshot, size)) ok = false;
 
     if (ok) {
         const usize offsets[] = {0, 4, 8, 12, 16};

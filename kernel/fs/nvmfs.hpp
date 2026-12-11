@@ -137,6 +137,7 @@ bool check_rights(NodeId id, u8 required, bool& has);
 u8 rights_of(NodeId id);
 
 bool selftest(u32& checks, Error& error);
+bool snapshot_size(usize& size);
 bool serialize(void* output, usize capacity, usize& size);
 bool deserialize(const void* input, usize size);
 

@@ -607,6 +607,47 @@ bool selftest(u32& checks, Error& error) {
     return true;
 }
 
+static bool snapshot_totals(usize& node_count, usize& tag_count, usize& stream_bytes) {
+    node_count = 0;
+    tag_count = 0;
+    stream_bytes = 0;
+    for (usize i = 0; i < g_node_capacity; ++i) {
+        const Node* node = g_nodes[i];
+        if (!node || !node->active) continue;
+        if (node->stream.size > MAX_STREAM_BYTES - stream_bytes) return false;
+        ++node_count;
+        stream_bytes += node->stream.size;
+    }
+    for (usize i = 0; i < g_tag_capacity; ++i)
+        if (g_tag_index[i].active) ++tag_count;
+    return node_count <= 0xFFFFFFFFULL && tag_count <= 0xFFFFFFFFULL;
+}
+
+static bool snapshot_required_size(usize node_count, usize tag_count,
+                                   usize stream_bytes, usize& total) {
+    const usize max = ~static_cast<usize>(0);
+    if (node_count > (max - sizeof(SnapshotHeader)) / sizeof(SnapshotNode))
+        return false;
+    usize records_size = sizeof(SnapshotHeader) + node_count * sizeof(SnapshotNode);
+    if (tag_count > (max - records_size) / sizeof(SnapshotTag)) return false;
+    records_size += tag_count * sizeof(SnapshotTag);
+    if (stream_bytes > MAX_STREAM_BYTES || stream_bytes > max - records_size)
+        return false;
+    total = records_size + stream_bytes;
+    return true;
+}
+
+bool snapshot_size(usize& size) {
+    Lock guard;
+    size = 0;
+    if (!g_initialized) return false;
+    usize node_count = 0;
+    usize tag_count = 0;
+    usize stream_bytes = 0;
+    return snapshot_totals(node_count, tag_count, stream_bytes)
+        && snapshot_required_size(node_count, tag_count, stream_bytes, size);
+}
+
 bool serialize(void* output, usize capacity, usize& size) {
     Lock guard;
     size = 0;
@@ -615,21 +656,10 @@ bool serialize(void* output, usize capacity, usize& size) {
     usize node_count = 0;
     usize tag_count = 0;
     usize stream_bytes = 0;
-    for (usize i = 0; i < g_node_capacity; ++i) {
-        const Node* node = g_nodes[i];
-        if (!node || !node->active) continue;
-        ++node_count;
-        stream_bytes += node->stream.size;
-    }
-    for (usize i = 0; i < g_tag_capacity; ++i)
-        if (g_tag_index[i].active) ++tag_count;
-    if (node_count > 0xFFFFFFFFULL || tag_count > 0xFFFFFFFFULL) return false;
-
-    const usize records_size = sizeof(SnapshotHeader)
-        + node_count * sizeof(SnapshotNode)
-        + tag_count * sizeof(SnapshotTag);
-    if (stream_bytes > MAX_STREAM_BYTES || records_size > capacity
-        || stream_bytes > capacity - records_size) return false;
+    usize required = 0;
+    if (!snapshot_totals(node_count, tag_count, stream_bytes)
+        || !snapshot_required_size(node_count, tag_count, stream_bytes, required)
+        || required > capacity) return false;
 
     auto* bytes = static_cast<u8*>(output);
     SnapshotHeader header{SNAPSHOT_MAGIC, SNAPSHOT_VERSION, 0,
@@ -672,7 +702,7 @@ bool serialize(void* output, usize capacity, usize& size) {
         memcpy(bytes + stream_data_offset + stream_offset, node->stream.bytes, node->stream.size);
         stream_offset += node->stream.size;
     }
-    size = records_size + stream_bytes;
+    size = required;
     return true;
 }
 
@@ -695,7 +725,8 @@ bool deserialize(const void* input, usize size) {
     const usize tags_size = tag_count * sizeof(SnapshotTag);
     const usize stream_offset = sizeof(SnapshotHeader) + nodes_size + tags_size;
     if (stream_offset < sizeof(SnapshotHeader)
-        || stream_offset > size || header.stream_bytes > size - stream_offset) return false;
+        || stream_offset > size || header.stream_bytes != size - stream_offset)
+        return false;
 
     Node** staged_nodes = nullptr;
     TagIndex* staged_tags = nullptr;
@@ -719,6 +750,7 @@ bool deserialize(const void* input, usize size) {
 
     const auto* bytes = static_cast<const u8*>(input);
     usize offset = sizeof(SnapshotHeader);
+    usize expected_stream_offset = 0;
     u64 max_id = 0;
     u64 stream_total = 0;
     for (usize i = 0; i < node_count; ++i) {
@@ -728,6 +760,7 @@ bool deserialize(const void* input, usize size) {
         if (!record.id || record.type > static_cast<u8>(NodeType::process)
             || !has_terminator(record.name, NAME_CAPACITY)
             || record.stream_size > MAX_STREAM_SIZE
+            || record.stream_offset != expected_stream_offset
             || record.stream_offset > header.stream_bytes
             || record.stream_size > header.stream_bytes - record.stream_offset) {
             discard();
@@ -763,6 +796,7 @@ bool deserialize(const void* input, usize size) {
                    record.stream_size);
         }
         staged_nodes[i] = node;
+        expected_stream_offset += record.stream_size;
         stream_total += record.stream_size;
         if (record.id > max_id) max_id = record.id;
     }
